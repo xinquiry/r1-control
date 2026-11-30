@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from enum import Enum
 import math
+from pathlib import Path
 import threading
 import time
 from typing import Callable, Sequence
@@ -68,8 +69,10 @@ class ArmController:
         self._gripper_q_goal = config.gripper.open_rad
 
         # Runtime adjustable tuning
-        self._speed_scale = 0.5   # scales max_joint_speed_rad_s in (0.1 .. 1.0)
+        self._speed_scale = 0.5   # scales max_joint_speed_rad_s in (0.05 .. 1.0)
         self._gravity_enabled = config.gravity_comp_enabled
+        self._gravity_scale = config.gravity_comp_scale
+        self._operator_yaw_deg = config.operator_yaw_deg
 
     @property
     def name(self) -> str:
@@ -194,9 +197,9 @@ class ArmController:
             self._cart_vel[:] = 0.0
             self._gripper_active = False
             if self._bus is not None and self._bus.is_open():
-                self._bus.stop_all()
                 self._mode = ControlMode.IDLE
                 self._fault_reason = reason
+                self._bus.stop_all()
             return self.state_dict()
 
     def clear_faults(self) -> dict:
@@ -213,9 +216,26 @@ class ArmController:
         with self._lock:
             self._speed_scale = float(np.clip(scale, 0.05, 1.0))
 
-    def set_gravity_comp(self, enabled: bool) -> None:
+    def set_gravity_comp(self, enabled: bool, scale: float | None = None) -> None:
         with self._lock:
             self._gravity_enabled = bool(enabled)
+            if scale is not None:
+                self._gravity_scale = float(np.clip(scale, 0.0, 1.5))
+
+    def set_operator_yaw(self, yaw_deg: float) -> None:
+        with self._lock:
+            self._operator_yaw_deg = float(yaw_deg)
+
+    def _rotate_operator_twist(self, twist: np.ndarray) -> np.ndarray:
+        if abs(self._operator_yaw_deg) < 1e-6:
+            return twist
+        yaw = math.radians(self._operator_yaw_deg)
+        c, s = math.cos(yaw), math.sin(yaw)
+        rot_z = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+        out = twist.copy()
+        out[:3] = rot_z @ twist[:3]
+        out[3:] = rot_z @ twist[3:]
+        return out
 
     def set_joint_target(self, q_rad: Sequence[float]) -> dict:
         if len(q_rad) != 7:
@@ -223,7 +243,7 @@ class ArmController:
         with self._lock:
             self._require_connected_locked()
             if self._mode != ControlMode.JOINT:
-                self.set_mode(ControlMode.JOINT)
+                raise RuntimeError(f"{self.name}: switch to JOINT mode explicitly before setting joint targets")
             self._q_goal = self.kin.clamp_q(q_rad)
             return self.state_dict()
 
@@ -233,7 +253,7 @@ class ArmController:
         with self._lock:
             self._require_connected_locked()
             if self._mode != ControlMode.JOINT:
-                self.set_mode(ControlMode.JOINT)
+                raise RuntimeError(f"{self.name}: switch to JOINT mode explicitly before jogging joints")
             goal = self._q_goal.copy()
             goal[joint_index] += float(delta_rad)
             self._q_goal = self.kin.clamp_q(goal)
@@ -247,7 +267,7 @@ class ArmController:
         with self._lock:
             self._require_connected_locked()
             if self._mode != ControlMode.CARTESIAN:
-                self.set_mode(ControlMode.CARTESIAN)
+                raise RuntimeError(f"{self.name}: switch to CARTESIAN mode explicitly before moving pose")
             self._cart_pos = np.asarray(xyz_m, dtype=float)
             if rpy_rad is not None:
                 self._cart_rot = self.kin.rpy_to_matrix(rpy_rad)
@@ -262,7 +282,7 @@ class ArmController:
         with self._lock:
             self._require_connected_locked()
             if self._mode != ControlMode.CARTESIAN:
-                self.set_mode(ControlMode.CARTESIAN)
+                return self.state_dict()
             self._cart_pos = self._cart_pos + np.asarray(dxyz_m, dtype=float)
             dr = np.asarray(drpy_rad, dtype=float)
             if np.linalg.norm(dr) > 0.0:
@@ -270,16 +290,21 @@ class ArmController:
             self._cart_vel[:] = 0.0
             return self.state_dict()
 
-    def set_cartesian_velocity(self, twist: Sequence[float]) -> None:
-        """Continuous keyboard/mouse Cartesian velocity [vx, vy, vz, wx, wy, wz]."""
+    def set_cartesian_velocity(self, twist: Sequence[float]) -> bool:
+        """Continuous keyboard Cartesian velocity [vx, vy, vz, wx, wy, wz].
+
+        Never auto-enables FOC: ignored unless already in CARTESIAN mode.
+        """
         if len(twist) != 6:
             raise ValueError("twist must have 6 values [vx, vy, vz, wx, wy, wz]")
         with self._lock:
-            self._require_connected_locked()
+            if self._bus is None or not self._bus.is_open():
+                return False
             if self._mode != ControlMode.CARTESIAN:
-                self.set_mode(ControlMode.CARTESIAN)
-            self._cart_vel = np.asarray(twist, dtype=float)
+                return False
+            self._cart_vel = self._rotate_operator_twist(np.asarray(twist, dtype=float))
             self._cart_vel_stamp = time.monotonic()
+            return True
 
     def preview_ik(
         self,
@@ -385,7 +410,7 @@ class ArmController:
                 arm_cmds = [MotorCommand(mode=0) for _ in range(7)]
             else:
                 tau_ff = (
-                    self.kin.gravity_torque(q_meas) * self.config.gravity_comp_scale
+                    self.kin.gravity_torque(q_meas) * self._gravity_scale
                     if self._gravity_enabled
                     else np.zeros(7, dtype=float)
                 )
@@ -398,7 +423,7 @@ class ArmController:
                             dq=0.0,
                             tau=float(tau_ff[i]),
                             kp=0.0,
-                            kd=float(self.config.arm_kd[i]),
+                            kd=float(self.config.guide_kd[i]),
                             mode=1,
                             timeout=True,
                         )
@@ -412,24 +437,31 @@ class ArmController:
                         # Auto-zero continuous velocity if client stopped streaming (deadman watchdog).
                         if now - self._cart_vel_stamp > self._cart_vel_timeout_s:
                             self._cart_vel[:] = 0.0
-                        if np.any(self._cart_vel != 0.0):
+                        jogging = bool(np.any(self._cart_vel != 0.0))
+                        if jogging:
                             v_lin = self._cart_vel[:3] * self._speed_scale
                             v_ang = self._cart_vel[3:] * self._speed_scale
                             self._cart_pos = self._cart_pos + v_lin * dt
                             if np.linalg.norm(v_ang) > 0.0:
                                 self._cart_rot = pin.exp3(v_ang * dt) @ self._cart_rot
 
-                        q_ik = self.kin.solve_ik_step(
-                            self._q_cmd,
-                            self._cart_pos,
-                            self._cart_rot,
-                            dt=dt,
-                        )
-                        delta = q_ik - self._q_cmd
-                        self._q_cmd = self._q_cmd + np.clip(delta, -max_step, max_step)
+                        # Only run Pink IK when actively moving or tracking a pose delta;
+                        # keeps the arm rock-still when no key is pressed.
+                        fk_cmd = self.kin.fk(self._q_cmd)
+                        pos_err = float(np.linalg.norm(self._cart_pos - fk_cmd.position))
+                        rot_err = self.kin.orientation_error_rad(self._cart_rot, fk_cmd.rotation)
+                        if jogging or pos_err > 5e-4 or rot_err > math.radians(0.25):
+                            q_ik = self.kin.solve_ik_step(
+                                self._q_cmd,
+                                self._cart_pos,
+                                self._cart_rot,
+                                dt=dt,
+                            )
+                            delta = q_ik - self._q_cmd
+                            self._q_cmd = self._q_cmd + np.clip(delta, -max_step, max_step)
                         # Keep target pose softly synced if IK saturated at workspace boundary.
-                        if np.linalg.norm(self._cart_pos - self._fk.position) > 0.25:
-                            self._cart_pos = self._fk.position + 0.25 * (
+                        if np.linalg.norm(self._cart_pos - self._fk.position) > 0.20:
+                            self._cart_pos = self._fk.position + 0.20 * (
                                 (self._cart_pos - self._fk.position)
                                 / np.linalg.norm(self._cart_pos - self._fk.position)
                             )
@@ -519,12 +551,16 @@ class ArmController:
                 "name": self.name,
                 "side": self.config.side,
                 "enabled": self.config.enabled,
+                "port": self.config.port,
+                "port_exists": True if self.mock else Path(self.config.port).exists(),
                 "mock": self.mock,
                 "connected": self.is_connected,
                 "mode": self._mode.value,
                 "fault": self._fault_reason,
                 "speed_scale": round(self._speed_scale, 3),
                 "gravity_comp": self._gravity_enabled,
+                "gravity_scale": round(self._gravity_scale, 3),
+                "operator_yaw_deg": round(self._operator_yaw_deg, 1),
                 "camera": self.config.camera,
                 "limits": {
                     "lower_rad": self.kin.lower_limits.tolist(),

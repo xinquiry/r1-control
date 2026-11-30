@@ -31,6 +31,23 @@ class PayloadConfig(BaseModel):
     com_link7_m: tuple[float, float, float] = (0.0, -0.106, 0.0)
 
 
+class IKConfig(BaseModel):
+    posture_ref_rad: list[float] = Field(
+        default_factory=lambda: [0.0, 1.05, 0.35, 1.35, 0.0, 0.0, 0.0]
+    )
+    position_cost: float = 1.0
+    orientation_cost: float = 0.25
+    posture_cost: float = 0.08
+    damping: float = 0.03
+
+    @field_validator("posture_ref_rad")
+    @classmethod
+    def _check_posture_len7(cls, v: list[float]) -> list[float]:
+        if len(v) != 7:
+            raise ValueError("posture_ref_rad must have 7 values")
+        return v
+
+
 class ArmConfig(BaseModel):
     name: str
     side: Literal["left", "right"]
@@ -44,22 +61,25 @@ class ArmConfig(BaseModel):
     rate_hz: float = 100.0
     arm_kp: list[float] = Field(default_factory=lambda: [60.0, 60.0, 60.0, 60.0, 40.0, 40.0, 30.0])
     arm_kd: list[float] = Field(default_factory=lambda: [1.5, 1.5, 1.5, 1.5, 1.0, 1.0, 0.8])
+    guide_kd: list[float] = Field(default_factory=lambda: [0.35, 0.35, 0.30, 0.30, 0.20, 0.20, 0.15])
     max_joint_speed_rad_s: float = 1.5
     max_tracking_error_rad: float = 0.6
     max_temperature_c: int = 65
     feedback_timeout_s: float = 0.5
     gravity_comp_enabled: bool = True
     gravity_comp_scale: float = 1.0
+    ik: IKConfig = Field(default_factory=IKConfig)
+    operator_yaw_deg: float = 0.0
     gripper: GripperConfig = Field(default_factory=GripperConfig)
     payload: PayloadConfig = Field(default_factory=PayloadConfig)
     tcp_offset_xyz_m: tuple[float, float, float] = (0.0, -0.12, 0.0)
     tcp_offset_rpy_rad: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
-    @field_validator("arm_kp", "arm_kd")
+    @field_validator("arm_kp", "arm_kd", "guide_kd")
     @classmethod
     def _check_len7(cls, v: list[float]) -> list[float]:
         if len(v) != 7:
-            raise ValueError("arm_kp / arm_kd must have 7 values")
+            raise ValueError("arm_kp / arm_kd / guide_kd must have 7 values")
         return v
 
 

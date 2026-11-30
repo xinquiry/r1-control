@@ -29,7 +29,8 @@ def test_controller_modes_cartesian_and_gripper():
         assert st_hold["mode"] == "hold"
         assert all(j["mode"] == 1 for j in st_hold["joints"])
 
-        # Move Cartesian target +2 cm in X
+        # Explicit mode switch to CARTESIAN before moving +2 cm in X
+        ctrl.set_mode(ControlMode.CARTESIAN)
         start_xyz = np.array(st_hold["tcp"]["xyz_m"])
         target_xyz = start_xyz + np.array([0.02, 0.0, 0.0])
         ctrl.set_cartesian_target(target_xyz.tolist())
@@ -45,14 +46,17 @@ def test_controller_modes_cartesian_and_gripper():
         st_grip = ctrl.state_dict()
         assert st_grip["gripper"]["opening"] < 0.15
 
-        # Guide mode enters zero-kp gravity compensation
+        # Guide mode enters zero-kp gravity compensation and is NOT kicked out by twist packets
         ctrl.set_mode(ControlMode.GUIDE)
         time.sleep(0.06)
+        assert ctrl.set_cartesian_velocity([0.05, 0.0, 0.0, 0.0, 0.0, 0.0]) is False
         assert ctrl.state_dict()["mode"] == "guide"
 
-        # E-stop drops to IDLE
+        # E-stop drops to IDLE and MUST NOT be revived by stale zero/nonzero twist packets
         ctrl.estop("test stop")
-        time.sleep(0.05)
+        assert ctrl.set_cartesian_velocity([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) is False
+        assert ctrl.set_cartesian_velocity([0.1, 0.0, 0.0, 0.0, 0.0, 0.0]) is False
+        time.sleep(0.06)
         st_stop = ctrl.state_dict()
         assert st_stop["mode"] == "idle"
         assert all(j["mode"] == 0 for j in st_stop["joints"])

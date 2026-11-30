@@ -42,6 +42,8 @@ class GripperRequest(BaseModel):
 class TuningRequest(BaseModel):
     speed_scale: float | None = Field(default=None, ge=0.05, le=1.0)
     gravity_comp: bool | None = None
+    gravity_scale: float | None = Field(default=None, ge=0.0, le=1.5)
+    operator_yaw_deg: float | None = Field(default=None, ge=-180.0, le=180.0)
 
 
 def _get_arm_or_404(manager: ArmManager, name: str):
@@ -177,8 +179,14 @@ def create_app(manager: ArmManager) -> FastAPI:
         ctrl = _get_arm_or_404(manager, name)
         if req.speed_scale is not None:
             ctrl.set_speed_scale(req.speed_scale)
-        if req.gravity_comp is not None:
-            ctrl.set_gravity_comp(req.gravity_comp)
+        if req.gravity_comp is not None or req.gravity_scale is not None:
+            current_grav = ctrl.state_dict()["gravity_comp"]
+            ctrl.set_gravity_comp(
+                current_grav if req.gravity_comp is None else req.gravity_comp,
+                req.gravity_scale,
+            )
+        if req.operator_yaw_deg is not None:
+            ctrl.set_operator_yaw(req.operator_yaw_deg)
         return ctrl.state_dict()
 
     @app.post("/api/arms/{name}/clear-faults")
@@ -232,7 +240,7 @@ def create_app(manager: ArmManager) -> FastAPI:
                     ctrl.jog_cartesian_delta(dxyz, [math.radians(v) for v in drpy_deg])
                 elif msg_type == "joint_target":
                     q_deg = msg.get("q_deg")
-                    if q_deg and len(q_deg) == 7:
+                    if q_deg and len(q_deg) == 7 and ctrl.mode == ControlMode.JOINT:
                         ctrl.set_joint_target([math.radians(v) for v in q_deg])
                 elif msg_type == "gripper":
                     if msg.get("stop"):

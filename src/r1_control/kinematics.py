@@ -49,6 +49,11 @@ class ArmKinematics:
         payload_com_link7_m: Sequence[float] = (0.0, 0.0, 0.0),
         tcp_offset_xyz_m: Sequence[float] = (0.0, 0.0, 0.0),
         tcp_offset_rpy_rad: Sequence[float] = (0.0, 0.0, 0.0),
+        posture_ref_rad: Sequence[float] = (0.0, 1.05, 0.35, 1.35, 0.0, 0.0, 0.0),
+        position_cost: float = 1.0,
+        orientation_cost: float = 0.25,
+        posture_cost: float = 0.08,
+        damping: float = 0.03,
         solver: str = "daqp",
     ) -> None:
         self.urdf_path = Path(urdf_path)
@@ -78,6 +83,11 @@ class ArmKinematics:
         self.solver = solver
         self.lower_limits = np.array(self.model.lowerPositionLimit, dtype=float)
         self.upper_limits = np.array(self.model.upperPositionLimit, dtype=float)
+        self.posture_ref = self.clamp_q(posture_ref_rad, margin=1e-3)
+        self.default_position_cost = float(position_cost)
+        self.default_orientation_cost = float(orientation_cost)
+        self.default_posture_cost = float(posture_cost)
+        self.default_damping = float(damping)
         self._frame_ids = {
             name: self.model.getFrameId(name)
             for name in LINK_NAMES
@@ -93,6 +103,11 @@ class ArmKinematics:
             payload_com_link7_m=cfg.payload.com_link7_m,
             tcp_offset_xyz_m=cfg.tcp_offset_xyz_m if cfg.gripper.enabled else (0.0, 0.0, 0.0),
             tcp_offset_rpy_rad=cfg.tcp_offset_rpy_rad if cfg.gripper.enabled else (0.0, 0.0, 0.0),
+            posture_ref_rad=cfg.ik.posture_ref_rad,
+            position_cost=cfg.ik.position_cost,
+            orientation_cost=cfg.ik.orientation_cost,
+            posture_cost=cfg.ik.posture_cost,
+            damping=cfg.ik.damping,
         )
 
     def clamp_q(self, q: Sequence[float], margin: float = 0.0) -> np.ndarray:
@@ -135,30 +150,37 @@ class ArmKinematics:
         dt: float = 0.01,
         *,
         frame: str = "tcp",
-        position_cost: float = 1.0,
-        orientation_cost: float = 0.4,
-        posture_cost: float = 1e-2,
-        damping: float = 1e-2,
+        position_cost: float | None = None,
+        orientation_cost: float | None = None,
+        posture_cost: float | None = None,
+        damping: float | None = None,
         q_posture: Sequence[float] | None = None,
     ) -> np.ndarray:
-        """Compute one differential Pink QP IK step, safely respecting URDF joint limits."""
+        """Compute one differential Pink QP IK step with fixed ergonomic nullspace anchor."""
         # Clamp seed strictly inside URDF bounds so Pink's QP stays feasible even if
         # a parked physical joint starts slightly past a soft zero limit (e.g. J4 ~ -4 deg).
         q_seed = self.clamp_q(q_current, margin=1e-4)
         cfg = pink.Configuration(self.model, self.data, q_seed)
 
+        pos_c = self.default_position_cost if position_cost is None else position_cost
+        ori_c = self.default_orientation_cost if orientation_cost is None else orientation_cost
+        post_c = self.default_posture_cost if posture_cost is None else posture_cost
+        damp = self.default_damping if damping is None else damping
+
         frame_task = FrameTask(
             frame,
-            position_cost=position_cost,
-            orientation_cost=orientation_cost,
-            lm_damping=damping,
+            position_cost=pos_c,
+            orientation_cost=ori_c,
+            lm_damping=damp,
         )
         frame_task.set_target(
             pin.SE3(np.asarray(target_rot, dtype=float), np.asarray(target_pos, dtype=float))
         )
 
-        posture_task = PostureTask(cost=posture_cost)
-        posture_ref = q_seed if q_posture is None else self.clamp_q(q_posture, margin=1e-4)
+        # Anchor the redundant 7th DoF (elbow swivel) to a fixed natural posture rather than
+        # drifting with q_seed, keeping motions smooth and human-like.
+        posture_task = PostureTask(cost=post_c)
+        posture_ref = self.posture_ref if q_posture is None else self.clamp_q(q_posture, margin=1e-4)
         posture_task.set_target(posture_ref)
 
         velocity = pink.solve_ik(
@@ -166,7 +188,7 @@ class ArmKinematics:
             [frame_task, posture_task],
             dt,
             solver=self.solver,
-            damping=damping,
+            damping=damp,
             limits=[self._config_limit],
         )
         cfg.integrate_inplace(velocity, dt)
@@ -184,7 +206,7 @@ class ArmKinematics:
         rot_tol_deg: float = 0.5,
         dt: float = 0.05,
         position_cost: float = 1.0,
-        orientation_cost: float = 0.4,
+        orientation_cost: float = 0.35,
     ) -> IKResult:
         """Iteratively solve absolute Cartesian pose IK using Pink."""
         q = self.clamp_q(q_seed, margin=1e-4)
@@ -207,9 +229,9 @@ class ArmKinematics:
                 frame=frame,
                 position_cost=position_cost,
                 orientation_cost=orientation_cost,
-                posture_cost=1e-3,
+                posture_cost=0.015,
                 damping=1e-3,
-                q_posture=q_seed,
+                q_posture=self.posture_ref,
             )
             cur = self.fk(q, frame=frame)
             pos_err = float(np.linalg.norm(tgt_pos - cur.position))

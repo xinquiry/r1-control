@@ -9,6 +9,8 @@ defaults:
   # Control gains aligned with official r1-7a_sdk demos (kp=60, kd=1.0).
   arm_kp: [60.0, 60.0, 60.0, 60.0, 40.0, 40.0, 30.0]
   arm_kd: [1.5, 1.5, 1.5, 1.5, 1.0, 1.0, 0.8]
+  # Lighter damping in GUIDE (hand-guidance) mode so the arm feels smooth to move.
+  guide_kd: [0.35, 0.35, 0.30, 0.30, 0.20, 0.20, 0.15]
   # Motion & safety limits (aligned with official demo_arm_motion: max_track_err=0.6 rad).
   max_joint_speed_rad_s: 1.5
   max_tracking_error_rad: 0.6
@@ -17,6 +19,15 @@ defaults:
   # Gravity compensation (optional, uses Pinocchio RNEA with URDF + Dex1 payload).
   gravity_comp_enabled: true
   gravity_comp_scale: 1.0
+  # Pinocchio + Pink QP IK parameters (fixed natural elbow posture prevents 7-DoF drift).
+  ik:
+    posture_ref_rad: [0.0, 1.05, 0.35, 1.35, 0.0, 0.0, 0.0]
+    position_cost: 1.0
+    orientation_cost: 0.25
+    posture_cost: 0.08
+    damping: 0.03
+  # Optional yaw rotation (deg) aligning operator WASD forward/left with base_link frame.
+  operator_yaw_deg: 0.0
   # Dex1-1 gripper mounted on the same RS-485 bus at motor_id=7.
   gripper:
     enabled: true
