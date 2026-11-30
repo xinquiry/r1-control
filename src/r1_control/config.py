@@ -61,7 +61,9 @@ class ArmConfig(BaseModel):
     rate_hz: float = 100.0
     arm_kp: list[float] = Field(default_factory=lambda: [60.0, 60.0, 60.0, 60.0, 40.0, 40.0, 30.0])
     arm_kd: list[float] = Field(default_factory=lambda: [1.5, 1.5, 1.5, 1.5, 1.0, 1.0, 0.8])
-    guide_kd: list[float] = Field(default_factory=lambda: [0.35, 0.35, 0.30, 0.30, 0.20, 0.20, 0.15])
+    guide_kd: list[float] = Field(
+        default_factory=lambda: [0.35, 0.35, 0.30, 0.30, 0.20, 0.20, 0.15]
+    )
     max_joint_speed_rad_s: float = 1.5
     max_tracking_error_rad: float = 0.6
     max_temperature_c: int = 65

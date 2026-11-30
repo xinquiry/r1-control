@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 
 import numpy as np
-import pinocchio as pin
 import pink
+import pinocchio as pin
 from pink.limits import ConfigurationLimit
 from pink.tasks import FrameTask, PostureTask
 
@@ -22,15 +22,15 @@ LINK_NAMES = ("base_link", "Link1", "Link2", "Link3", "Link4", "Link5", "Link6",
 @dataclass(slots=True)
 class FKResult:
     frame: str
-    position: np.ndarray          # (3,) meters in base_link frame
-    rotation: np.ndarray          # (3, 3) rotation matrix
-    rpy: np.ndarray               # (3,) roll, pitch, yaw in radians
+    position: np.ndarray  # (3,) meters in base_link frame
+    rotation: np.ndarray  # (3, 3) rotation matrix
+    rpy: np.ndarray  # (3,) roll, pitch, yaw in radians
     link_positions: dict[str, list[float]]
 
 
 @dataclass(slots=True)
 class IKResult:
-    q: np.ndarray                 # (7,) radians
+    q: np.ndarray  # (7,) radians
     converged: bool
     position_error_m: float
     orientation_error_deg: float
@@ -76,7 +76,9 @@ class ArmKinematics:
         tcp_xyz = np.asarray(tcp_offset_xyz_m, dtype=float)
         tcp_placement = link7_frame.placement * pin.SE3(tcp_rot, tcp_xyz)
         self.model.addFrame(
-            pin.Frame("tcp", link7_frame.parentJoint, link7_id, tcp_placement, pin.FrameType.OP_FRAME)
+            pin.Frame(
+                "tcp", link7_frame.parentJoint, link7_id, tcp_placement, pin.FrameType.OP_FRAME
+            )
         )
 
         self.data = self.model.createData()
@@ -89,14 +91,12 @@ class ArmKinematics:
         self.default_posture_cost = float(posture_cost)
         self.default_damping = float(damping)
         self._frame_ids = {
-            name: self.model.getFrameId(name)
-            for name in LINK_NAMES
-            if self.model.existFrame(name)
+            name: self.model.getFrameId(name) for name in LINK_NAMES if self.model.existFrame(name)
         }
         self._config_limit = ConfigurationLimit(self.model, config_limit_gain=0.5)
 
     @classmethod
-    def from_config(cls, cfg: ArmConfig) -> "ArmKinematics":
+    def from_config(cls, cfg: ArmConfig) -> ArmKinematics:
         return cls(
             cfg.urdf,
             payload_mass_kg=cfg.payload.mass_kg if cfg.gripper.enabled else 0.0,
@@ -135,7 +135,9 @@ class ArmKinematics:
 
     @staticmethod
     def rpy_to_matrix(rpy: Sequence[float]) -> np.ndarray:
-        return np.array(pin.rpy.rpyToMatrix(float(rpy[0]), float(rpy[1]), float(rpy[2])), dtype=float)
+        return np.array(
+            pin.rpy.rpyToMatrix(float(rpy[0]), float(rpy[1]), float(rpy[2])), dtype=float
+        )
 
     @staticmethod
     def orientation_error_rad(target_rot: np.ndarray, actual_rot: np.ndarray) -> float:
@@ -180,7 +182,9 @@ class ArmKinematics:
         # Anchor the redundant 7th DoF (elbow swivel) to a fixed natural posture rather than
         # drifting with q_seed, keeping motions smooth and human-like.
         posture_task = PostureTask(cost=post_c)
-        posture_ref = self.posture_ref if q_posture is None else self.clamp_q(q_posture, margin=1e-4)
+        posture_ref = (
+            self.posture_ref if q_posture is None else self.clamp_q(q_posture, margin=1e-4)
+        )
         posture_task.set_target(posture_ref)
 
         velocity = pink.solve_ik(
@@ -238,8 +242,14 @@ class ArmKinematics:
             rot_err_deg = math.degrees(self.orientation_error_rad(tgt_rot, cur.rotation))
             if pos_err <= pos_tol_m and rot_err_deg <= rot_tol_deg:
                 converged = True
-                return IKResult(q=q, converged=True, position_error_m=pos_err,
-                                orientation_error_deg=rot_err_deg, iterations=iters, fk=cur)
+                return IKResult(
+                    q=q,
+                    converged=True,
+                    position_error_m=pos_err,
+                    orientation_error_deg=rot_err_deg,
+                    iterations=iters,
+                    fk=cur,
+                )
 
         cur = self.fk(q, frame=frame)
         return IKResult(

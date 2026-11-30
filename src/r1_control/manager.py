@@ -13,8 +13,7 @@ class ArmManager:
         self.config = config or load_config()
         self.mock = mock
         self.arms: dict[str, ArmController] = {
-            name: ArmController(arm_cfg, mock=mock)
-            for name, arm_cfg in self.config.arms.items()
+            name: ArmController(arm_cfg, mock=mock) for name, arm_cfg in self.config.arms.items()
         }
 
     def get(self, name: str) -> ArmController:

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import sys
 import threading
 import time
-from typing import Iterator
+from collections.abc import Iterator
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -122,12 +122,24 @@ class CameraStream:
         img = np.zeros((360, 640, 3), dtype=np.uint8)
         img[:] = (22, 18, 15)
         cv2.putText(
-            img, f"{self.name} (MOCK CAMERA)", (28, 70),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (240, 190, 60), 2, cv2.LINE_AA,
+            img,
+            f"{self.name} (MOCK CAMERA)",
+            (28, 70),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (240, 190, 60),
+            2,
+            cv2.LINE_AA,
         )
         cv2.putText(
-            img, time.strftime("%H:%M:%S") + f"  frame={idx}", (28, 120),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (180, 200, 220), 1, cv2.LINE_AA,
+            img,
+            time.strftime("%H:%M:%S") + f"  frame={idx}",
+            (28, 120),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (180, 200, 220),
+            1,
+            cv2.LINE_AA,
         )
         cx = int(320 + 180 * np.sin(idx * 0.08))
         cv2.circle(img, (cx, 230), 28, (212, 182, 6), -1)
@@ -140,7 +152,9 @@ class CameraStream:
         idx = 0
         try:
             if not self.mock:
-                resolved = str(Path(self.device).resolve()) if Path(self.device).exists() else self.device
+                resolved = (
+                    str(Path(self.device).resolve()) if Path(self.device).exists() else self.device
+                )
                 backend = cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY
                 cap = cv2.VideoCapture(resolved, backend)
                 if not cap.isOpened():

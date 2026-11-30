@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from enum import Enum
 import math
-from pathlib import Path
 import threading
 import time
-from typing import Callable, Sequence
+from collections.abc import Callable, Sequence
+from enum import StrEnum
+from pathlib import Path
 
 import numpy as np
 import pinocchio as pin
@@ -17,14 +17,14 @@ from .config import ArmConfig
 from .kinematics import ArmKinematics, FKResult
 
 
-class ControlMode(str, Enum):
+class ControlMode(StrEnum):
     DISCONNECTED = "disconnected"
-    IDLE = "idle"           # mode=0 stop/free
-    HOLD = "hold"           # FOC hold at current anchor
-    JOINT = "joint"         # smooth joint-space target tracking
-    CARTESIAN = "cartesian" # Pinocchio+Pink real-time Cartesian target / jog
-    GUIDE = "guide"         # zero-kp gravity-compensated hand guidance
-    FAULT = "fault"         # stopped after hardware/safety fault
+    IDLE = "idle"  # mode=0 stop/free
+    HOLD = "hold"  # FOC hold at current anchor
+    JOINT = "joint"  # smooth joint-space target tracking
+    CARTESIAN = "cartesian"  # Pinocchio+Pink real-time Cartesian target / jog
+    GUIDE = "guide"  # zero-kp gravity-compensated hand guidance
+    FAULT = "fault"  # stopped after hardware/safety fault
 
 
 class ArmController:
@@ -69,7 +69,7 @@ class ArmController:
         self._gripper_q_goal = config.gripper.open_rad
 
         # Runtime adjustable tuning
-        self._speed_scale = 0.5   # scales max_joint_speed_rad_s in (0.05 .. 1.0)
+        self._speed_scale = 0.5  # scales max_joint_speed_rad_s in (0.05 .. 1.0)
         self._gravity_enabled = config.gravity_comp_enabled
         self._gravity_scale = config.gravity_comp_scale
         self._operator_yaw_deg = config.operator_yaw_deg
@@ -112,8 +112,10 @@ class ArmController:
                     break
         if not snap.all_arm_ready:
             bus.close()
-            missing = [f"J{i+1}" for i, fb in enumerate(snap.arm) if not fb.ready]
-            raise TimeoutError(f"{self.name}: timed out waiting for arm feedback (missing {missing})")
+            missing = [f"J{i + 1}" for i, fb in enumerate(snap.arm) if not fb.ready]
+            raise TimeoutError(
+                f"{self.name}: timed out waiting for arm feedback (missing {missing})"
+            )
 
         q0 = np.array([fb.q for fb in snap.arm], dtype=float)
         fk0 = self.kin.fk(q0)
@@ -243,7 +245,9 @@ class ArmController:
         with self._lock:
             self._require_connected_locked()
             if self._mode != ControlMode.JOINT:
-                raise RuntimeError(f"{self.name}: switch to JOINT mode explicitly before setting joint targets")
+                raise RuntimeError(
+                    f"{self.name}: switch to JOINT mode explicitly before setting joint targets"
+                )
             self._q_goal = self.kin.clamp_q(q_rad)
             return self.state_dict()
 
@@ -253,7 +257,9 @@ class ArmController:
         with self._lock:
             self._require_connected_locked()
             if self._mode != ControlMode.JOINT:
-                raise RuntimeError(f"{self.name}: switch to JOINT mode explicitly before jogging joints")
+                raise RuntimeError(
+                    f"{self.name}: switch to JOINT mode explicitly before jogging joints"
+                )
             goal = self._q_goal.copy()
             goal[joint_index] += float(delta_rad)
             self._q_goal = self.kin.clamp_q(goal)
@@ -267,7 +273,9 @@ class ArmController:
         with self._lock:
             self._require_connected_locked()
             if self._mode != ControlMode.CARTESIAN:
-                raise RuntimeError(f"{self.name}: switch to CARTESIAN mode explicitly before moving pose")
+                raise RuntimeError(
+                    f"{self.name}: switch to CARTESIAN mode explicitly before moving pose"
+                )
             self._cart_pos = np.asarray(xyz_m, dtype=float)
             if rpy_rad is not None:
                 self._cart_rot = self.kin.rpy_to_matrix(rpy_rad)
@@ -339,7 +347,12 @@ class ArmController:
             self._require_connected_locked()
             if not gcfg.enabled:
                 raise RuntimeError(f"{self.name}: gripper is disabled in config")
-            if self._snapshot and self._snapshot.gripper and self._snapshot.gripper.ready and not self._gripper_active:
+            if (
+                self._snapshot
+                and self._snapshot.gripper
+                and self._snapshot.gripper.ready
+                and not self._gripper_active
+            ):
                 self._gripper_q_cmd = float(self._snapshot.gripper.q)
             self._gripper_q_goal = logical_rad + self._gripper_wrap_offset
             self._gripper_active = True
@@ -395,7 +408,12 @@ class ArmController:
             max_step = self.config.max_joint_speed_rad_s * self._speed_scale * dt
 
             # Hardware fault & over-temperature checks while active in FOC
-            if mode in (ControlMode.HOLD, ControlMode.JOINT, ControlMode.CARTESIAN, ControlMode.GUIDE):
+            if mode in (
+                ControlMode.HOLD,
+                ControlMode.JOINT,
+                ControlMode.CARTESIAN,
+                ControlMode.GUIDE,
+            ):
                 fault = self._check_hardware_health(snap, q_meas, mode)
                 if fault is not None:
                     self._mode = ControlMode.FAULT
@@ -507,14 +525,14 @@ class ArmController:
     ) -> str | None:
         for i, fb in enumerate(snap.arm):
             if fb.error_code != 0:
-                return f"J{i+1} hardware error 0x{fb.error_code:x}"
+                return f"J{i + 1} hardware error 0x{fb.error_code:x}"
             if fb.max_temp > self.config.max_temperature_c:
-                return f"J{i+1} over-temperature ({fb.max_temp} C > {self.config.max_temperature_c} C)"
+                return f"J{i + 1} over-temperature ({fb.max_temp} C > {self.config.max_temperature_c} C)"
             if mode != ControlMode.GUIDE:
                 err = abs(float(self._q_cmd[i]) - float(q_meas[i]))
                 if err > self.config.max_tracking_error_rad:
                     return (
-                        f"J{i+1} tracking error {math.degrees(err):.1f} deg "
+                        f"J{i + 1} tracking error {math.degrees(err):.1f} deg "
                         f"exceeds limit {math.degrees(self.config.max_tracking_error_rad):.1f} deg"
                     )
         return None
@@ -570,7 +588,7 @@ class ArmController:
                 },
                 "joints": [
                     {
-                        "name": f"J{i+1}",
+                        "name": f"J{i + 1}",
                         "q_rad": round(fb.q, 5),
                         "q_deg": round(math.degrees(fb.q), 2),
                         "dq_rad_s": round(fb.dq, 4),

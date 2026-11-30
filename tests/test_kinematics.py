@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import pytest
 
@@ -25,7 +23,7 @@ def test_fk_and_roundtrip_ik_both_sides(arm_name: str):
     # Small reachable Cartesian offset (3 cm in X, 2 cm in Z) keeping orientation
     target_pos = fk0.position + np.array([0.03, 0.0, 0.02])
     res = kin.solve_ik(q_seed, target_pos, fk0.rotation, max_iters=100)
-    assert res.converged, f"{arm_name} IK did not converge: err={res.position_error_m*1000:.2f}mm"
+    assert res.converged, f"{arm_name} IK did not converge: err={res.position_error_m * 1000:.2f}mm"
     assert res.position_error_m < 1e-3
     assert res.orientation_error_deg < 0.5
     assert np.all(res.q >= kin.lower_limits - 1e-6)

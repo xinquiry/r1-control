@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import math
-from pathlib import Path
+from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -103,7 +102,9 @@ def create_app(manager: ArmManager) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         jpg = await asyncio.to_thread(cam.get_frame, 2.5)
         if not jpg:
-            raise HTTPException(status_code=503, detail=cam.info().get("error") or "No frame available")
+            raise HTTPException(
+                status_code=503, detail=cam.info().get("error") or "No frame available"
+            )
         return Response(content=jpg, media_type="image/jpeg")
 
     @app.get("/api/cameras/{name}/stream")
@@ -222,7 +223,9 @@ def create_app(manager: ArmManager) -> FastAPI:
         async def sender():
             try:
                 while not stop_sender.is_set():
-                    await ws.send_json({"type": "state", "mock": manager.mock, "arms": manager.list_states()})
+                    await ws.send_json(
+                        {"type": "state", "mock": manager.mock, "arms": manager.list_states()}
+                    )
                     await asyncio.sleep(0.05)  # 20 Hz UI telemetry
             except Exception:
                 pass

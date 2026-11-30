@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Sequence
+from collections.abc import Sequence
 
 from ..config import ArmConfig
 from .base import BusSnapshot, MotorCommand, MotorFeedback

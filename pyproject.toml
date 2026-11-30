@@ -25,6 +25,7 @@ dependencies = [
 dev = [
     "httpx>=0.27",
     "pytest>=8.0",
+    "ruff>=0.9",
 ]
 
 [project.scripts]
@@ -35,3 +36,13 @@ packages = ["src/r1_control"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+

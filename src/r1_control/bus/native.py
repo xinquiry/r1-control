@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import fcntl
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from ..config import ArmConfig
 from .base import BusSnapshot, MotorCommand, MotorFeedback
@@ -107,8 +107,7 @@ class NativeBus:
         if len(arm_cmds) != 7:
             raise ValueError("Expected 7 arm motor commands")
         native_arm = [
-            self._native.MotorCmd(c.q, c.dq, c.tau, c.kp, c.kd, c.mode, c.timeout)
-            for c in arm_cmds
+            self._native.MotorCmd(c.q, c.dq, c.tau, c.kp, c.kd, c.mode, c.timeout) for c in arm_cmds
         ]
         native_grip = (
             self._native.MotorCmd(

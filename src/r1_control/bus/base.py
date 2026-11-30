@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol, Sequence
+from typing import Protocol
 
 
 @dataclass(slots=True)
@@ -13,7 +14,7 @@ class MotorCommand:
     tau: float = 0.0
     kp: float = 0.0
     kd: float = 0.0
-    mode: int = 0       # 0 = stop/brake, 1 = FOC
+    mode: int = 0  # 0 = stop/brake, 1 = FOC
     timeout: bool = True
 
 
