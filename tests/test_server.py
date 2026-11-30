@@ -16,7 +16,7 @@ def test_rest_and_websocket_flow():
     with TestClient(app) as client:
         r = client.get("/")
         assert r.status_code == 200
-        assert "R1-7A Console" in r.text
+        assert "R1-7A Control Studio" in r.text
 
         r = client.get("/api/arms")
         assert r.status_code == 200

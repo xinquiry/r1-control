@@ -9,14 +9,16 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..camera import CameraManager
+from ..config import repo_root
 from ..controller import ControlMode
 from ..manager import ArmManager
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+WEB_DIST_DIR = repo_root() / "web" / "dist"
 
 
 class ModeRequest(BaseModel):
@@ -74,9 +76,20 @@ def create_app(manager: ArmManager) -> FastAPI:
 
     app = FastAPI(title="R1-7A Control Server", version="0.2.0", lifespan=lifespan)
 
+    assets_dir = WEB_DIST_DIR / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="web-assets")
+
     @app.get("/")
     async def index():
-        return FileResponse(STATIC_DIR / "index.html")
+        index_html = WEB_DIST_DIR / "index.html"
+        if index_html.is_file():
+            return FileResponse(index_html)
+        return HTMLResponse(
+            "<h2>R1-7A Control Studio frontend not built yet.</h2>"
+            "<p>Run <code>./scripts/build_web.sh</code> or <code>cd web &amp;&amp; npm install &amp;&amp; npm run build</code>.</p>",
+            status_code=200,
+        )
 
     @app.get("/api/cameras")
     async def list_cameras():

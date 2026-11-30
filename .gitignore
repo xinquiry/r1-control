@@ -8,4 +8,7 @@ build/
 dist/
 *.egg-info/
 results/
+web/node_modules/
+web/dist/
+*.tsbuildinfo
 .DS_Store
