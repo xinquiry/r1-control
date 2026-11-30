@@ -1,0 +1,255 @@
+"""FastAPI + WebSocket local server for multi-arm + Dex1 keyboard/mouse teleop."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+import math
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+from ..camera import CameraManager
+from ..controller import ControlMode
+from ..manager import ArmManager
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class ModeRequest(BaseModel):
+    mode: Literal["idle", "hold", "joint", "cartesian", "guide"]
+
+
+class JointTargetRequest(BaseModel):
+    q_rad: list[float] | None = None
+    q_deg: list[float] | None = None
+
+
+class CartesianTargetRequest(BaseModel):
+    xyz_m: list[float] = Field(..., min_length=3, max_length=3)
+    rpy_deg: list[float] | None = Field(default=None, min_length=3, max_length=3)
+    rpy_rad: list[float] | None = Field(default=None, min_length=3, max_length=3)
+
+
+class GripperRequest(BaseModel):
+    opening: float | None = Field(default=None, ge=0.0, le=1.0)
+    stop: bool = False
+
+
+class TuningRequest(BaseModel):
+    speed_scale: float | None = Field(default=None, ge=0.05, le=1.0)
+    gravity_comp: bool | None = None
+
+
+def _get_arm_or_404(manager: ArmManager, name: str):
+    try:
+        return manager.get(name)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _resolve_rpy_rad(req: CartesianTargetRequest) -> list[float] | None:
+    if req.rpy_rad is not None:
+        return req.rpy_rad
+    if req.rpy_deg is not None:
+        return [math.radians(v) for v in req.rpy_deg]
+    return None
+
+
+def create_app(manager: ArmManager) -> FastAPI:
+    cameras = CameraManager(manager.config, mock=manager.mock)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            cameras.close_all()
+            manager.close_all()
+
+    app = FastAPI(title="R1-7A Control Server", version="0.2.0", lifespan=lifespan)
+
+    @app.get("/")
+    async def index():
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/cameras")
+    async def list_cameras():
+        return {"cameras": cameras.list_info()}
+
+    @app.get("/api/cameras/{name}/snapshot")
+    async def camera_snapshot(name: str):
+        try:
+            cam = cameras.get(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        jpg = await asyncio.to_thread(cam.get_frame, 2.5)
+        if not jpg:
+            raise HTTPException(status_code=503, detail=cam.info().get("error") or "No frame available")
+        return Response(content=jpg, media_type="image/jpeg")
+
+    @app.get("/api/cameras/{name}/stream")
+    async def camera_stream(name: str):
+        try:
+            cam = cameras.get(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not cam.exists:
+            raise HTTPException(status_code=503, detail=f"Camera device missing: {cam.device}")
+        return StreamingResponse(
+            cam.mjpeg_generator(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+        )
+
+    @app.get("/api/arms")
+    async def list_arms():
+        return {"mock": manager.mock, "arms": manager.list_states()}
+
+    @app.post("/api/arms/{name}/connect")
+    async def connect_arm(name: str):
+        ctrl = _get_arm_or_404(manager, name)
+        try:
+            return await asyncio.to_thread(ctrl.connect)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/arms/{name}/disconnect")
+    async def disconnect_arm(name: str):
+        ctrl = _get_arm_or_404(manager, name)
+        await asyncio.to_thread(ctrl.disconnect)
+        return ctrl.state_dict()
+
+    @app.post("/api/arms/{name}/mode")
+    async def set_mode(name: str, req: ModeRequest):
+        ctrl = _get_arm_or_404(manager, name)
+        try:
+            return ctrl.set_mode(ControlMode(req.mode))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/arms/{name}/joints")
+    async def set_joints(name: str, req: JointTargetRequest):
+        ctrl = _get_arm_or_404(manager, name)
+        if req.q_rad is not None:
+            q = req.q_rad
+        elif req.q_deg is not None:
+            q = [math.radians(v) for v in req.q_deg]
+        else:
+            raise HTTPException(status_code=422, detail="Provide q_rad or q_deg")
+        try:
+            return ctrl.set_joint_target(q)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/arms/{name}/cartesian")
+    async def set_cartesian(name: str, req: CartesianTargetRequest):
+        ctrl = _get_arm_or_404(manager, name)
+        try:
+            return ctrl.set_cartesian_target(req.xyz_m, _resolve_rpy_rad(req))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/arms/{name}/ik/preview")
+    async def preview_ik(name: str, req: CartesianTargetRequest):
+        ctrl = _get_arm_or_404(manager, name)
+        try:
+            return await asyncio.to_thread(ctrl.preview_ik, req.xyz_m, _resolve_rpy_rad(req))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/arms/{name}/gripper")
+    async def set_gripper(name: str, req: GripperRequest):
+        ctrl = _get_arm_or_404(manager, name)
+        try:
+            if req.stop:
+                return ctrl.stop_gripper()
+            if req.opening is None:
+                raise ValueError("Provide opening (0..1) or stop=true")
+            return ctrl.set_gripper_opening(req.opening)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/arms/{name}/tuning")
+    async def set_tuning(name: str, req: TuningRequest):
+        ctrl = _get_arm_or_404(manager, name)
+        if req.speed_scale is not None:
+            ctrl.set_speed_scale(req.speed_scale)
+        if req.gravity_comp is not None:
+            ctrl.set_gravity_comp(req.gravity_comp)
+        return ctrl.state_dict()
+
+    @app.post("/api/arms/{name}/clear-faults")
+    async def clear_faults(name: str):
+        ctrl = _get_arm_or_404(manager, name)
+        try:
+            return ctrl.clear_faults()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/estop")
+    async def estop():
+        return {"arms": manager.estop_all("Web UI E-STOP")}
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket):
+        await ws.accept()
+        stop_sender = asyncio.Event()
+
+        async def sender():
+            try:
+                while not stop_sender.is_set():
+                    await ws.send_json({"type": "state", "mock": manager.mock, "arms": manager.list_states()})
+                    await asyncio.sleep(0.05)  # 20 Hz UI telemetry
+            except Exception:
+                pass
+
+        sender_task = asyncio.create_task(sender())
+        try:
+            while True:
+                msg = await ws.receive_json()
+                msg_type = msg.get("type")
+                if msg_type == "estop":
+                    manager.estop_all("WebSocket E-STOP")
+                    continue
+
+                arm_name = msg.get("arm")
+                if not arm_name or arm_name not in manager.arms:
+                    continue
+                ctrl = manager.arms[arm_name]
+                if not ctrl.is_connected:
+                    continue
+
+                if msg_type == "twist":
+                    twist = msg.get("twist", [0.0] * 6)
+                    if len(twist) == 6:
+                        ctrl.set_cartesian_velocity(twist)
+                elif msg_type == "delta":
+                    dxyz = msg.get("dxyz_m", [0.0, 0.0, 0.0])
+                    drpy_deg = msg.get("drpy_deg", [0.0, 0.0, 0.0])
+                    ctrl.jog_cartesian_delta(dxyz, [math.radians(v) for v in drpy_deg])
+                elif msg_type == "joint_target":
+                    q_deg = msg.get("q_deg")
+                    if q_deg and len(q_deg) == 7:
+                        ctrl.set_joint_target([math.radians(v) for v in q_deg])
+                elif msg_type == "gripper":
+                    if msg.get("stop"):
+                        ctrl.stop_gripper()
+                    elif "opening" in msg:
+                        ctrl.set_gripper_opening(float(msg["opening"]))
+        except WebSocketDisconnect:
+            pass
+        finally:
+            stop_sender.set()
+            sender_task.cancel()
+            # Zero any active continuous Cartesian velocity on browser disconnect (deadman safety).
+            for ctrl in manager.arms.values():
+                if ctrl.is_connected and ctrl.mode == ControlMode.CARTESIAN:
+                    try:
+                        ctrl.set_cartesian_velocity([0.0] * 6)
+                    except Exception:
+                        pass
+
+    return app

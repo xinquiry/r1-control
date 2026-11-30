@@ -1,0 +1,106 @@
+"""Multi-arm, gripper, and camera configuration loader."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field, field_validator
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+class GripperConfig(BaseModel):
+    enabled: bool = True
+    motor_id: int = 7
+    gear_ratio: float = 25.0
+    closed_rad: float = 0.10
+    open_rad: float = 5.10
+    kp: float = 5.0
+    kd: float = 0.05
+    max_speed_rad_s: float = 2.5
+    max_tracking_error_rad: float = 0.8
+
+
+class PayloadConfig(BaseModel):
+    mass_kg: float = 0.365
+    com_link7_m: tuple[float, float, float] = (0.0, -0.106, 0.0)
+
+
+class ArmConfig(BaseModel):
+    name: str
+    side: Literal["left", "right"]
+    enabled: bool = True
+    port: str
+    calibration: Path
+    urdf: Path
+    camera: str | None = None
+
+    baudrate: int = 6000000
+    rate_hz: float = 100.0
+    arm_kp: list[float] = Field(default_factory=lambda: [60.0, 60.0, 60.0, 60.0, 40.0, 40.0, 30.0])
+    arm_kd: list[float] = Field(default_factory=lambda: [1.5, 1.5, 1.5, 1.5, 1.0, 1.0, 0.8])
+    max_joint_speed_rad_s: float = 1.5
+    max_tracking_error_rad: float = 0.6
+    max_temperature_c: int = 65
+    feedback_timeout_s: float = 0.5
+    gravity_comp_enabled: bool = True
+    gravity_comp_scale: float = 1.0
+    gripper: GripperConfig = Field(default_factory=GripperConfig)
+    payload: PayloadConfig = Field(default_factory=PayloadConfig)
+    tcp_offset_xyz_m: tuple[float, float, float] = (0.0, -0.12, 0.0)
+    tcp_offset_rpy_rad: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    @field_validator("arm_kp", "arm_kd")
+    @classmethod
+    def _check_len7(cls, v: list[float]) -> list[float]:
+        if len(v) != 7:
+            raise ValueError("arm_kp / arm_kd must have 7 values")
+        return v
+
+
+class SystemConfig(BaseModel):
+    sdk_dir: Path = Path("/home/xy/arm/r1-7a_upstream")
+    arms: dict[str, ArmConfig]
+
+    def get_arm(self, name: str) -> ArmConfig:
+        if name not in self.arms:
+            raise KeyError(f"Unknown arm '{name}'. Available: {sorted(self.arms)}")
+        return self.arms[name]
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _resolve_path(value: str | Path, root: Path) -> Path:
+    p = Path(value)
+    return p if p.is_absolute() else (root / p).resolve()
+
+
+def load_config(path: str | Path | None = None) -> SystemConfig:
+    root = repo_root()
+    cfg_path = Path(path or os.environ.get("R1_CONFIG", root / "config" / "arms.yaml"))
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    defaults = raw.get("defaults", {}) or {}
+    sdk_dir = Path(os.environ.get("R1_SDK_DIR", raw.get("sdk_dir", "/home/xy/arm/r1-7a_upstream")))
+
+    arms: dict[str, ArmConfig] = {}
+    for name, item in (raw.get("arms") or {}).items():
+        merged = _deep_merge(defaults, item or {})
+        merged["name"] = name
+        merged["urdf"] = _resolve_path(merged["urdf"], root)
+        merged["calibration"] = _resolve_path(merged["calibration"], root)
+        arms[name] = ArmConfig.model_validate(merged)
+
+    return SystemConfig(sdk_dir=sdk_dir, arms=arms)

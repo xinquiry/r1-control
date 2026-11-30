@@ -1,0 +1,566 @@
+"""Per-arm 100 Hz real-time controller supporting arm + Dex1 gripper + Pink IK."""
+
+from __future__ import annotations
+
+from enum import Enum
+import math
+import threading
+import time
+from typing import Callable, Sequence
+
+import numpy as np
+import pinocchio as pin
+
+from .bus import ArmBus, BusSnapshot, MockBus, MotorCommand, NativeBus
+from .config import ArmConfig
+from .kinematics import ArmKinematics, FKResult
+
+
+class ControlMode(str, Enum):
+    DISCONNECTED = "disconnected"
+    IDLE = "idle"           # mode=0 stop/free
+    HOLD = "hold"           # FOC hold at current anchor
+    JOINT = "joint"         # smooth joint-space target tracking
+    CARTESIAN = "cartesian" # Pinocchio+Pink real-time Cartesian target / jog
+    GUIDE = "guide"         # zero-kp gravity-compensated hand guidance
+    FAULT = "fault"         # stopped after hardware/safety fault
+
+
+class ArmController:
+    """Owns one arm's bus, Pinocchio+Pink kinematics, and 100 Hz real-time thread."""
+
+    def __init__(
+        self,
+        config: ArmConfig,
+        *,
+        mock: bool = False,
+        bus_factory: Callable[[ArmConfig], ArmBus] | None = None,
+    ) -> None:
+        self.config = config
+        self.mock = mock
+        self._bus_factory = bus_factory or (MockBus if mock else NativeBus)
+        self.kin = ArmKinematics.from_config(config)
+
+        self._lock = threading.RLock()
+        self._bus: ArmBus | None = None
+        self._thread: threading.Thread | None = None
+        self._stop_evt = threading.Event()
+
+        self._mode = ControlMode.DISCONNECTED
+        self._fault_reason: str | None = None
+        self._snapshot: BusSnapshot | None = None
+        self._fk: FKResult | None = None
+
+        # Arm command state (radians, URDF frame)
+        self._q_cmd = np.zeros(7, dtype=float)
+        self._q_goal = np.zeros(7, dtype=float)
+        self._cart_pos = np.zeros(3, dtype=float)
+        self._cart_rot = np.eye(3, dtype=float)
+        self._cart_vel = np.zeros(6, dtype=float)  # [vx, vy, vz, wx, wy, wz]
+        self._cart_vel_stamp = 0.0
+        self._cart_vel_timeout_s = 0.35
+
+        # Gripper command state (motor-frame output radians + 2*pi power-on wrap offset)
+        self._gripper_detected = False
+        self._gripper_active = False
+        self._gripper_wrap_offset = 0.0
+        self._gripper_q_cmd = config.gripper.open_rad
+        self._gripper_q_goal = config.gripper.open_rad
+
+        # Runtime adjustable tuning
+        self._speed_scale = 0.5   # scales max_joint_speed_rad_s in (0.1 .. 1.0)
+        self._gravity_enabled = config.gravity_comp_enabled
+
+    @property
+    def name(self) -> str:
+        return self.config.name
+
+    @property
+    def mode(self) -> ControlMode:
+        with self._lock:
+            return self._mode
+
+    @property
+    def is_connected(self) -> bool:
+        with self._lock:
+            return self._bus is not None and self._bus.is_open()
+
+    def connect(self, timeout_s: float = 2.0) -> dict:
+        with self._lock:
+            if self._bus is not None and self._bus.is_open():
+                return self.state_dict()
+
+        bus = self._bus_factory(self.config)
+        if not bus.open():
+            raise RuntimeError(f"Failed to open bus for {self.name} ({self.config.port})")
+
+        # Poll mode=0 stop frames until all 7 arm motors report fresh state.
+        zero_arm = [MotorCommand(mode=0) for _ in range(7)]
+        zero_grip = MotorCommand(mode=0) if self.config.gripper.enabled else None
+        deadline = time.monotonic() + timeout_s
+        snap = bus.snapshot()
+        while time.monotonic() < deadline:
+            bus.step(zero_arm, zero_grip)
+            time.sleep(0.015)
+            snap = bus.snapshot()
+            if snap.all_arm_ready:
+                # Give gripper one extra cycle if enabled
+                if not self.config.gripper.enabled or snap.gripper_ready:
+                    break
+        if not snap.all_arm_ready:
+            bus.close()
+            missing = [f"J{i+1}" for i, fb in enumerate(snap.arm) if not fb.ready]
+            raise TimeoutError(f"{self.name}: timed out waiting for arm feedback (missing {missing})")
+
+        q0 = np.array([fb.q for fb in snap.arm], dtype=float)
+        fk0 = self.kin.fk(q0)
+
+        with self._lock:
+            self._bus = bus
+            self._snapshot = snap
+            self._fk = fk0
+            self._q_cmd = q0.copy()
+            self._q_goal = q0.copy()
+            self._cart_pos = fk0.position.copy()
+            self._cart_rot = fk0.rotation.copy()
+            self._cart_vel[:] = 0.0
+            self._gripper_detected = bool(snap.gripper_ready)
+            self._gripper_active = False
+            self._gripper_wrap_offset = 0.0
+            if snap.gripper is not None and snap.gripper_ready:
+                gq = float(snap.gripper.q)
+                # M4010 single-turn power-on wrap: when powered on open (> pi rad),
+                # encoder reports q - 2*pi (around -1.2 rad). Detect and align cleanly.
+                if gq < self.config.gripper.closed_rad - 0.5:
+                    turns = round((gq - self.config.gripper.open_rad) / (2.0 * math.pi))
+                    self._gripper_wrap_offset = turns * 2.0 * math.pi
+                self._gripper_q_cmd = gq
+                self._gripper_q_goal = gq
+            self._mode = ControlMode.IDLE
+            self._fault_reason = None
+            self._stop_evt.clear()
+            self._thread = threading.Thread(
+                target=self._control_loop, name=f"r1-ctrl-{self.name}", daemon=True
+            )
+            self._thread.start()
+            return self.state_dict()
+
+    def disconnect(self) -> None:
+        self._stop_evt.set()
+        thread = None
+        with self._lock:
+            thread = self._thread
+            self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.5)
+        with self._lock:
+            if self._bus is not None:
+                try:
+                    self._bus.stop_all()
+                finally:
+                    self._bus.close()
+                    self._bus = None
+            self._mode = ControlMode.DISCONNECTED
+            self._cart_vel[:] = 0.0
+            self._gripper_active = False
+
+    def set_mode(self, mode: ControlMode | str) -> dict:
+        target_mode = ControlMode(mode)
+        with self._lock:
+            self._require_connected_locked()
+            if target_mode == ControlMode.IDLE:
+                self._mode = ControlMode.IDLE
+                self._cart_vel[:] = 0.0
+                self._fault_reason = None
+                return self.state_dict()
+
+            if self._snapshot is None:
+                raise RuntimeError(f"{self.name}: no feedback snapshot available")
+
+            # Always anchor to the live measured pose on any FOC mode entry so there is zero jump.
+            q_now = np.array([fb.q for fb in self._snapshot.arm], dtype=float)
+            fk_now = self.kin.fk(q_now)
+            self._q_cmd = q_now.copy()
+            self._q_goal = q_now.copy()
+            self._cart_pos = fk_now.position.copy()
+            self._cart_rot = fk_now.rotation.copy()
+            self._cart_vel[:] = 0.0
+            self._fault_reason = None
+            self._mode = target_mode
+            return self.state_dict()
+
+    def estop(self, reason: str = "Emergency stop requested") -> dict:
+        with self._lock:
+            self._cart_vel[:] = 0.0
+            self._gripper_active = False
+            if self._bus is not None and self._bus.is_open():
+                self._bus.stop_all()
+                self._mode = ControlMode.IDLE
+                self._fault_reason = reason
+            return self.state_dict()
+
+    def clear_faults(self) -> dict:
+        with self._lock:
+            self._require_connected_locked()
+            assert self._bus is not None
+            self._bus.clear_faults()
+            self._fault_reason = None
+            if self._mode == ControlMode.FAULT:
+                self._mode = ControlMode.IDLE
+            return self.state_dict()
+
+    def set_speed_scale(self, scale: float) -> None:
+        with self._lock:
+            self._speed_scale = float(np.clip(scale, 0.05, 1.0))
+
+    def set_gravity_comp(self, enabled: bool) -> None:
+        with self._lock:
+            self._gravity_enabled = bool(enabled)
+
+    def set_joint_target(self, q_rad: Sequence[float]) -> dict:
+        if len(q_rad) != 7:
+            raise ValueError("Expected 7 joint angles in radians")
+        with self._lock:
+            self._require_connected_locked()
+            if self._mode != ControlMode.JOINT:
+                self.set_mode(ControlMode.JOINT)
+            self._q_goal = self.kin.clamp_q(q_rad)
+            return self.state_dict()
+
+    def jog_joint(self, joint_index: int, delta_rad: float) -> dict:
+        if not 0 <= joint_index < 7:
+            raise ValueError("joint_index must be 0..6")
+        with self._lock:
+            self._require_connected_locked()
+            if self._mode != ControlMode.JOINT:
+                self.set_mode(ControlMode.JOINT)
+            goal = self._q_goal.copy()
+            goal[joint_index] += float(delta_rad)
+            self._q_goal = self.kin.clamp_q(goal)
+            return self.state_dict()
+
+    def set_cartesian_target(
+        self,
+        xyz_m: Sequence[float],
+        rpy_rad: Sequence[float] | None = None,
+    ) -> dict:
+        with self._lock:
+            self._require_connected_locked()
+            if self._mode != ControlMode.CARTESIAN:
+                self.set_mode(ControlMode.CARTESIAN)
+            self._cart_pos = np.asarray(xyz_m, dtype=float)
+            if rpy_rad is not None:
+                self._cart_rot = self.kin.rpy_to_matrix(rpy_rad)
+            self._cart_vel[:] = 0.0
+            return self.state_dict()
+
+    def jog_cartesian_delta(
+        self,
+        dxyz_m: Sequence[float] = (0.0, 0.0, 0.0),
+        drpy_rad: Sequence[float] = (0.0, 0.0, 0.0),
+    ) -> dict:
+        with self._lock:
+            self._require_connected_locked()
+            if self._mode != ControlMode.CARTESIAN:
+                self.set_mode(ControlMode.CARTESIAN)
+            self._cart_pos = self._cart_pos + np.asarray(dxyz_m, dtype=float)
+            dr = np.asarray(drpy_rad, dtype=float)
+            if np.linalg.norm(dr) > 0.0:
+                self._cart_rot = pin.exp3(dr) @ self._cart_rot
+            self._cart_vel[:] = 0.0
+            return self.state_dict()
+
+    def set_cartesian_velocity(self, twist: Sequence[float]) -> None:
+        """Continuous keyboard/mouse Cartesian velocity [vx, vy, vz, wx, wy, wz]."""
+        if len(twist) != 6:
+            raise ValueError("twist must have 6 values [vx, vy, vz, wx, wy, wz]")
+        with self._lock:
+            self._require_connected_locked()
+            if self._mode != ControlMode.CARTESIAN:
+                self.set_mode(ControlMode.CARTESIAN)
+            self._cart_vel = np.asarray(twist, dtype=float)
+            self._cart_vel_stamp = time.monotonic()
+
+    def preview_ik(
+        self,
+        xyz_m: Sequence[float],
+        rpy_rad: Sequence[float] | None = None,
+    ) -> dict:
+        with self._lock:
+            q_seed = (
+                np.array([fb.q for fb in self._snapshot.arm], dtype=float)
+                if self._snapshot is not None
+                else np.zeros(7, dtype=float)
+            )
+        rot = None if rpy_rad is None else self.kin.rpy_to_matrix(rpy_rad)
+        res = self.kin.solve_ik(q_seed, xyz_m, rot)
+        return {
+            "converged": res.converged,
+            "q_rad": res.q.tolist(),
+            "q_deg": [math.degrees(v) for v in res.q],
+            "position_error_mm": res.position_error_m * 1000.0,
+            "orientation_error_deg": res.orientation_error_deg,
+            "iterations": res.iterations,
+            "predicted_xyz_m": res.fk.position.tolist(),
+            "predicted_rpy_deg": [math.degrees(v) for v in res.fk.rpy],
+        }
+
+    def set_gripper_opening(self, opening: float) -> dict:
+        """Set Dex1 gripper normalized opening: 0.0 = closed, 1.0 = open."""
+        opening = float(np.clip(opening, 0.0, 1.0))
+        gcfg = self.config.gripper
+        logical_rad = gcfg.closed_rad + opening * (gcfg.open_rad - gcfg.closed_rad)
+        with self._lock:
+            self._require_connected_locked()
+            if not gcfg.enabled:
+                raise RuntimeError(f"{self.name}: gripper is disabled in config")
+            if self._snapshot and self._snapshot.gripper and self._snapshot.gripper.ready and not self._gripper_active:
+                self._gripper_q_cmd = float(self._snapshot.gripper.q)
+            self._gripper_q_goal = logical_rad + self._gripper_wrap_offset
+            self._gripper_active = True
+            return self.state_dict()
+
+    def stop_gripper(self) -> dict:
+        with self._lock:
+            self._gripper_active = False
+            return self.state_dict()
+
+    def _require_connected_locked(self) -> None:
+        if self._bus is None or not self._bus.is_open():
+            raise RuntimeError(f"{self.name}: not connected")
+
+    def _control_loop(self) -> None:
+        period = 1.0 / max(10.0, float(self.config.rate_hz))
+        prev_t = time.monotonic()
+
+        while not self._stop_evt.is_set():
+            t0 = time.monotonic()
+            dt = min(0.05, max(1e-3, t0 - prev_t))
+            prev_t = t0
+
+            try:
+                self._step_once(dt, t0)
+            except Exception as exc:  # pragma: no cover - safety catch-all
+                with self._lock:
+                    self._mode = ControlMode.FAULT
+                    self._fault_reason = f"Control loop error: {exc}"
+                    self._cart_vel[:] = 0.0
+                    self._gripper_active = False
+                    if self._bus is not None and self._bus.is_open():
+                        self._bus.stop_all()
+
+            elapsed = time.monotonic() - t0
+            sleep_s = period - elapsed
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+
+    def _step_once(self, dt: float, now: float) -> None:
+        with self._lock:
+            bus = self._bus
+            if bus is None or not bus.is_open():
+                return
+            snap = bus.snapshot()
+            self._snapshot = snap
+            q_meas = np.array([fb.q for fb in snap.arm], dtype=float)
+            self._fk = self.kin.fk(q_meas)
+            if snap.gripper_ready:
+                self._gripper_detected = True
+
+            mode = self._mode
+            max_step = self.config.max_joint_speed_rad_s * self._speed_scale * dt
+
+            # Hardware fault & over-temperature checks while active in FOC
+            if mode in (ControlMode.HOLD, ControlMode.JOINT, ControlMode.CARTESIAN, ControlMode.GUIDE):
+                fault = self._check_hardware_health(snap, q_meas, mode)
+                if fault is not None:
+                    self._mode = ControlMode.FAULT
+                    self._fault_reason = fault
+                    self._cart_vel[:] = 0.0
+                    self._gripper_active = False
+                    bus.stop_all()
+                    return
+
+            # Compute arm commands according to mode
+            if mode in (ControlMode.IDLE, ControlMode.FAULT, ControlMode.DISCONNECTED):
+                arm_cmds = [MotorCommand(mode=0) for _ in range(7)]
+            else:
+                tau_ff = (
+                    self.kin.gravity_torque(q_meas) * self.config.gravity_comp_scale
+                    if self._gravity_enabled
+                    else np.zeros(7, dtype=float)
+                )
+
+                if mode == ControlMode.GUIDE:
+                    self._q_cmd = q_meas.copy()
+                    arm_cmds = [
+                        MotorCommand(
+                            q=float(q_meas[i]),
+                            dq=0.0,
+                            tau=float(tau_ff[i]),
+                            kp=0.0,
+                            kd=float(self.config.arm_kd[i]),
+                            mode=1,
+                            timeout=True,
+                        )
+                        for i in range(7)
+                    ]
+                else:
+                    if mode == ControlMode.JOINT:
+                        delta = self._q_goal - self._q_cmd
+                        self._q_cmd = self._q_cmd + np.clip(delta, -max_step, max_step)
+                    elif mode == ControlMode.CARTESIAN:
+                        # Auto-zero continuous velocity if client stopped streaming (deadman watchdog).
+                        if now - self._cart_vel_stamp > self._cart_vel_timeout_s:
+                            self._cart_vel[:] = 0.0
+                        if np.any(self._cart_vel != 0.0):
+                            v_lin = self._cart_vel[:3] * self._speed_scale
+                            v_ang = self._cart_vel[3:] * self._speed_scale
+                            self._cart_pos = self._cart_pos + v_lin * dt
+                            if np.linalg.norm(v_ang) > 0.0:
+                                self._cart_rot = pin.exp3(v_ang * dt) @ self._cart_rot
+
+                        q_ik = self.kin.solve_ik_step(
+                            self._q_cmd,
+                            self._cart_pos,
+                            self._cart_rot,
+                            dt=dt,
+                        )
+                        delta = q_ik - self._q_cmd
+                        self._q_cmd = self._q_cmd + np.clip(delta, -max_step, max_step)
+                        # Keep target pose softly synced if IK saturated at workspace boundary.
+                        if np.linalg.norm(self._cart_pos - self._fk.position) > 0.25:
+                            self._cart_pos = self._fk.position + 0.25 * (
+                                (self._cart_pos - self._fk.position)
+                                / np.linalg.norm(self._cart_pos - self._fk.position)
+                            )
+
+                    arm_cmds = [
+                        MotorCommand(
+                            q=float(self._q_cmd[i]),
+                            dq=0.0,
+                            tau=float(tau_ff[i]),
+                            kp=float(self.config.arm_kp[i]),
+                            kd=float(self.config.arm_kd[i]),
+                            mode=1,
+                            timeout=True,
+                        )
+                        for i in range(7)
+                    ]
+
+            # Compute gripper command
+            gripper_cmd: MotorCommand | None = None
+            if self.config.gripper.enabled and self._gripper_detected:
+                if self._gripper_active and mode != ControlMode.FAULT:
+                    gcfg = self.config.gripper
+                    g_step = gcfg.max_speed_rad_s * dt
+                    g_delta = self._gripper_q_goal - self._gripper_q_cmd
+                    self._gripper_q_cmd += float(np.clip(g_delta, -g_step, g_step))
+                    gripper_cmd = MotorCommand(
+                        q=float(self._gripper_q_cmd),
+                        dq=0.0,
+                        tau=0.0,
+                        kp=float(gcfg.kp),
+                        kd=float(gcfg.kd),
+                        mode=1,
+                        timeout=False,
+                    )
+                else:
+                    gripper_cmd = MotorCommand(mode=0)
+
+        # Perform serial I/O outside Python lock
+        bus.step(arm_cmds, gripper_cmd)
+
+    def _check_hardware_health(
+        self, snap: BusSnapshot, q_meas: np.ndarray, mode: ControlMode
+    ) -> str | None:
+        for i, fb in enumerate(snap.arm):
+            if fb.error_code != 0:
+                return f"J{i+1} hardware error 0x{fb.error_code:x}"
+            if fb.max_temp > self.config.max_temperature_c:
+                return f"J{i+1} over-temperature ({fb.max_temp} C > {self.config.max_temperature_c} C)"
+            if mode != ControlMode.GUIDE:
+                err = abs(float(self._q_cmd[i]) - float(q_meas[i]))
+                if err > self.config.max_tracking_error_rad:
+                    return (
+                        f"J{i+1} tracking error {math.degrees(err):.1f} deg "
+                        f"exceeds limit {math.degrees(self.config.max_tracking_error_rad):.1f} deg"
+                    )
+        return None
+
+    def state_dict(self) -> dict:
+        with self._lock:
+            snap = self._snapshot
+            fk = self._fk
+            gcfg = self.config.gripper
+            gripper_info = None
+            if snap is not None and snap.gripper is not None:
+                gfb = snap.gripper
+                span = max(1e-6, gcfg.open_rad - gcfg.closed_rad)
+                logical_q = gfb.q - self._gripper_wrap_offset
+                logical_goal = self._gripper_q_goal - self._gripper_wrap_offset
+                opening = float(np.clip((logical_q - gcfg.closed_rad) / span, 0.0, 1.0))
+                goal_opening = float(np.clip((logical_goal - gcfg.closed_rad) / span, 0.0, 1.0))
+                gripper_info = {
+                    "enabled": gcfg.enabled,
+                    "detected": self._gripper_detected,
+                    "active": self._gripper_active,
+                    "q_rad": round(gfb.q, 4),
+                    "logical_q_rad": round(logical_q, 4),
+                    "wrap_offset_rad": round(self._gripper_wrap_offset, 4),
+                    "opening": round(opening, 4),
+                    "goal_opening": round(goal_opening, 4),
+                    "tau_nm": round(gfb.tau, 4),
+                    "temp_c": gfb.max_temp,
+                    "mode": gfb.mode,
+                    "error_code": gfb.error_code,
+                }
+
+            return {
+                "name": self.name,
+                "side": self.config.side,
+                "enabled": self.config.enabled,
+                "mock": self.mock,
+                "connected": self.is_connected,
+                "mode": self._mode.value,
+                "fault": self._fault_reason,
+                "speed_scale": round(self._speed_scale, 3),
+                "gravity_comp": self._gravity_enabled,
+                "camera": self.config.camera,
+                "limits": {
+                    "lower_rad": self.kin.lower_limits.tolist(),
+                    "upper_rad": self.kin.upper_limits.tolist(),
+                    "lower_deg": [round(math.degrees(v), 2) for v in self.kin.lower_limits],
+                    "upper_deg": [round(math.degrees(v), 2) for v in self.kin.upper_limits],
+                },
+                "joints": [
+                    {
+                        "name": f"J{i+1}",
+                        "q_rad": round(fb.q, 5),
+                        "q_deg": round(math.degrees(fb.q), 2),
+                        "dq_rad_s": round(fb.dq, 4),
+                        "tau_nm": round(fb.tau, 3),
+                        "q_cmd_deg": round(math.degrees(float(self._q_cmd[i])), 2),
+                        "mode": fb.mode,
+                        "temp_c": fb.max_temp,
+                        "voltage_v": round(fb.voltage, 1),
+                        "error_code": fb.error_code,
+                    }
+                    for i, fb in enumerate(snap.arm)
+                ]
+                if snap is not None
+                else [],
+                "tcp": {
+                    "xyz_m": [round(float(v), 5) for v in fk.position],
+                    "rpy_rad": [round(float(v), 5) for v in fk.rpy],
+                    "rpy_deg": [round(math.degrees(float(v)), 2) for v in fk.rpy],
+                    "target_xyz_m": [round(float(v), 5) for v in self._cart_pos],
+                    "target_rpy_deg": [
+                        round(math.degrees(float(v)), 2)
+                        for v in pin.rpy.matrixToRpy(self._cart_rot)
+                    ],
+                    "links": fk.link_positions,
+                }
+                if fk is not None
+                else None,
+                "gripper": gripper_info,
+            }

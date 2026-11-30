@@ -1,0 +1,61 @@
+"""Tests for FastAPI REST + WebSocket teleop server."""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from r1_control.config import load_config
+from r1_control.manager import ArmManager
+from r1_control.server import create_app
+
+
+def test_rest_and_websocket_flow():
+    mgr = ArmManager(load_config(), mock=True)
+    app = create_app(mgr)
+
+    with TestClient(app) as client:
+        r = client.get("/")
+        assert r.status_code == 200
+        assert "R1-7A Console" in r.text
+
+        r = client.get("/api/arms")
+        assert r.status_code == 200
+        data = r.json()
+        assert data["mock"] is True
+        assert set(data["arms"].keys()) == {"arm1", "arm2", "arm3", "arm4"}
+
+        # Cameras endpoint + mock JPEG snapshot
+        r = client.get("/api/cameras")
+        assert r.status_code == 200
+        cams = r.json()["cameras"]
+        assert "arm2" in cams and "arm4" in cams
+        r = client.get("/api/cameras/arm4/snapshot")
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "image/jpeg"
+        assert r.content[:2] == b"\xff\xd8"
+
+        # Connect arm4 & preview IK
+        r = client.post("/api/arms/arm4/connect")
+        assert r.status_code == 200
+        tcp = r.json()["tcp"]
+        xyz = tcp["xyz_m"]
+
+        r = client.post(
+            "/api/arms/arm4/ik/preview",
+            json={"xyz_m": [xyz[0] + 0.015, xyz[1], xyz[2]]},
+        )
+        assert r.status_code == 200
+        assert r.json()["converged"] is True
+
+        # WebSocket telemetry & twist command
+        with client.websocket_connect("/ws") as ws:
+            msg = ws.receive_json()
+            assert msg["type"] == "state"
+            assert msg["arms"]["arm4"]["connected"] is True
+            ws.send_json({"type": "twist", "arm": "arm4", "twist": [0.02, 0, 0, 0, 0, 0]})
+            ws.send_json({"type": "gripper", "arm": "arm4", "opening": 0.8})
+            ws.send_json({"type": "estop"})
+
+        r = client.post("/api/arms/arm4/disconnect")
+        assert r.status_code == 200
+        assert r.json()["connected"] is False

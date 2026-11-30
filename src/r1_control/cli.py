@@ -1,0 +1,130 @@
+"""CLI entry point (`r1`) for R1-7A multi-arm + Dex1 control."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+
+import uvicorn
+
+from .config import load_config, repo_root
+from .manager import ArmManager
+from .server import create_app
+
+
+def _cmd_devices(args) -> int:
+    cfg = load_config(args.config)
+    print(f"SDK dir: {cfg.sdk_dir} ({'OK' if cfg.sdk_dir.exists() else 'MISSING'})")
+    for name, arm in cfg.arms.items():
+        port_ok = Path(arm.port).exists()
+        calib_ok = arm.calibration.exists()
+        urdf_ok = arm.urdf.exists()
+        cam_str = ""
+        if arm.camera:
+            cam_ok = Path(arm.camera).exists()
+            cam_str = f" | camera={'OK' if cam_ok else 'MISSING'}({arm.camera})"
+        print(
+            f"  {name:5s} [{arm.side:5s}] enabled={str(arm.enabled):5s} "
+            f"| port={'OK' if port_ok else 'MISSING'} "
+            f"| calib={'OK' if calib_ok else 'MISSING'} "
+            f"| urdf={'OK' if urdf_ok else 'MISSING'}{cam_str}"
+        )
+    return 0
+
+
+def _cmd_status(args) -> int:
+    cfg = load_config(args.config)
+    mgr = ArmManager(cfg, mock=args.mock)
+    targets = [args.arm] if args.arm else [n for n, a in cfg.arms.items() if a.enabled]
+    results = {}
+    try:
+        for name in targets:
+            ctrl = mgr.get(name)
+            try:
+                st = ctrl.connect(timeout_s=args.timeout)
+                results[name] = st
+            except Exception as exc:
+                results[name] = {"error": str(exc)}
+            finally:
+                ctrl.disconnect()
+    finally:
+        mgr.close_all()
+
+    if args.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+        return 0
+
+    for name, st in results.items():
+        if "error" in st:
+            print(f"[{name}] ERROR: {st['error']}")
+            continue
+        q_deg = [j["q_deg"] for j in st["joints"]]
+        temps = [j["temp_c"] for j in st["joints"]]
+        volts = [j["voltage_v"] for j in st["joints"]]
+        print(f"[{name}] ({st['side']}) mode={st['mode']} V={volts[0] if volts else 0:.1f}V")
+        print("  J1..J7 (deg):", " ".join(f"{v:7.2f}" for v in q_deg))
+        print("  Temp   (°C) :", " ".join(f"{v:7d}" for v in temps))
+        if st["tcp"]:
+            xyz = st["tcp"]["xyz_m"]
+            rpy = st["tcp"]["rpy_deg"]
+            print(f"  TCP XYZ (m) : ({xyz[0]:.4f}, {xyz[1]:.4f}, {xyz[2]:.4f}) | RPY (deg): ({rpy[0]:.1f}, {rpy[1]:.1f}, {rpy[2]:.1f})")
+        if st["gripper"]:
+            g = st["gripper"]
+            print(
+                f"  Dex1 (ID7)  : detected={g['detected']} opening={g['opening']*100:.1f}% "
+                f"q={g['q_rad']:.3f} rad temp={g['temp_c']}°C"
+            )
+    return 0
+
+
+def _cmd_serve(args) -> int:
+    cfg = load_config(args.config)
+    mgr = ArmManager(cfg, mock=args.mock)
+    app = create_app(mgr)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    return 0
+
+
+def _cmd_build_native(args) -> int:
+    script = repo_root() / "scripts" / "build_native.sh"
+    cmd = [str(script)]
+    if args.sdk_dir:
+        cmd.append(args.sdk_dir)
+    return subprocess.call(cmd)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="r1", description="Unitree R1-7A + Dex1 control CLI")
+    parser.add_argument("--config", type=str, default=None, help="Path to arms.yaml")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_dev = sub.add_parser("devices", help="Check configured serial ports, URDFs, and cameras")
+    p_dev.set_defaults(func=_cmd_devices)
+
+    p_st = sub.add_parser("status", help="Read live 7-axis + Dex1 status (mode=0 stop frames)")
+    p_st.add_argument("--arm", type=str, default=None, help="Specific arm name (default: all enabled)")
+    p_st.add_argument("--mock", action="store_true", help="Use in-memory mock bus")
+    p_st.add_argument("--timeout", type=float, default=2.0, help="Feedback timeout seconds")
+    p_st.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_st.set_defaults(func=_cmd_status)
+
+    p_srv = sub.add_parser("serve", help="Start local FastAPI + WebSocket keyboard/mouse control UI")
+    p_srv.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
+    p_srv.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
+    p_srv.add_argument("--mock", action="store_true", help="Run with mock arms (no hardware)")
+    p_srv.set_defaults(func=_cmd_serve)
+
+    p_bld = sub.add_parser("build-native", help="Compile pybind11 _native module against official SDK")
+    p_bld.add_argument("--sdk-dir", default=None, help="Override R1_SDK_DIR")
+    p_bld.set_defaults(func=_cmd_build_native)
+
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

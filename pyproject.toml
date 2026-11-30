@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "r1-control"
+version = "0.2.0"
+description = "Unitree R1-7A multi-arm + Dex1 gripper control SDK, Pinocchio/Pink FK/IK, and Web keyboard/mouse teleop server."
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "daqp>=0.6",
+    "fastapi>=0.115",
+    "numpy>=1.26,<3",
+    "opencv-python-headless>=4.10",
+    "pin>=3.0",
+    "pin-pink>=3.1",
+    "pybind11>=2.13",
+    "pydantic>=2.9",
+    "pyyaml>=6.0",
+    "uvicorn[standard]>=0.32",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27",
+    "pytest>=8.0",
+]
+
+[project.scripts]
+r1 = "r1_control.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/r1_control"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

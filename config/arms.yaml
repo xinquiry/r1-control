@@ -1,0 +1,68 @@
+# Unitree R1-7A multi-arm + Dex1-1 gripper configuration.
+# Paths relative to repo root are resolved automatically.
+
+sdk_dir: /home/xy/arm/r1-7a_upstream
+
+defaults:
+  baudrate: 6000000
+  rate_hz: 100.0
+  # Control gains aligned with official r1-7a_sdk demos (kp=60, kd=1.0).
+  arm_kp: [60.0, 60.0, 60.0, 60.0, 40.0, 40.0, 30.0]
+  arm_kd: [1.5, 1.5, 1.5, 1.5, 1.0, 1.0, 0.8]
+  # Motion & safety limits (aligned with official demo_arm_motion: max_track_err=0.6 rad).
+  max_joint_speed_rad_s: 1.5
+  max_tracking_error_rad: 0.6
+  max_temperature_c: 65
+  feedback_timeout_s: 0.5
+  # Gravity compensation (optional, uses Pinocchio RNEA with URDF + Dex1 payload).
+  gravity_comp_enabled: true
+  gravity_comp_scale: 1.0
+  # Dex1-1 gripper mounted on the same RS-485 bus at motor_id=7.
+  gripper:
+    enabled: true
+    motor_id: 7
+    gear_ratio: 25.0
+    closed_rad: 0.10
+    open_rad: 5.10
+    kp: 5.0
+    kd: 0.05
+    max_speed_rad_s: 2.5
+    max_tracking_error_rad: 0.8
+  # Approximate Dex1-1 mass & CoM in Link7 frame for gravity compensation.
+  payload:
+    mass_kg: 0.365
+    com_link7_m: [0.0, -0.106, 0.0]
+  # Optional TCP offset from Link7 (meters, xyz + rpy rad).
+  tcp_offset_xyz_m: [0.0, -0.12, 0.0]
+  tcp_offset_rpy_rad: [0.0, 0.0, 0.0]
+
+arms:
+  arm1:
+    side: left
+    enabled: false
+    port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB62K8L-if00-port0
+    calibration: /home/xy/arm/r1-7a_upstream/config/joint_calib_left.txt
+    urdf: assets/urdf/r1_left.urdf
+
+  arm2:
+    side: left
+    enabled: true
+    port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBFJAAO-if00-port0
+    calibration: /home/xy/arm/r1-7a_upstream/config/joint_calib_left.txt
+    urdf: assets/urdf/r1_left.urdf
+    camera: /dev/v4l/by-id/usb-JR0001_JR0001_JR0001-video-index0
+
+  arm3:
+    side: right
+    enabled: true
+    port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBNVS3Y-if00-port0
+    calibration: /home/xy/arm/r1-7a_upstream/config/joint_calib_right.txt
+    urdf: assets/urdf/r1_right.urdf
+
+  arm4:
+    side: right
+    enabled: true
+    port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBS3EP4-if00-port0
+    calibration: /home/xy/arm/r1-7a_upstream/config/joint_calib_right.txt
+    urdf: assets/urdf/r1_right.urdf
+    camera: /dev/v4l/by-id/usb-JR0002_JR0002_JR0002-video-index0
