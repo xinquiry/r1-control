@@ -13,7 +13,7 @@ if(NOT DEFINED R1_SDK_DIR OR R1_SDK_DIR STREQUAL "")
   if(DEFINED ENV{R1_SDK_DIR})
     set(R1_SDK_DIR "$ENV{R1_SDK_DIR}")
   else()
-    set(R1_SDK_DIR "/home/xy/arm/r1-7a_upstream")
+    get_filename_component(R1_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/r1-7a_sdk" ABSOLUTE)
   endif()
 endif()
 

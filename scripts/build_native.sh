@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SDK_DIR="${1:-${R1_SDK_DIR:-/home/xy/arm/r1-7a_upstream}}"
+SDK_DIR="${1:-${R1_SDK_DIR:-${REPO_ROOT}/third_party/r1-7a_sdk}}"
 BUILD_DIR="${REPO_ROOT}/build/native"
 
 if [[ "$(uname -s)" != "Linux" ]]; then
@@ -12,8 +12,15 @@ if [[ "$(uname -s)" != "Linux" ]]; then
 fi
 
 if [[ ! -d "${SDK_DIR}/thirdparty/motor_controller" ]]; then
+  if [[ "${SDK_DIR}" == "${REPO_ROOT}/third_party/r1-7a_sdk" && -d "${REPO_ROOT}/.git" ]]; then
+    echo "Initializing third_party/r1-7a_sdk submodule..."
+    git -C "${REPO_ROOT}" submodule update --init --recursive third_party/r1-7a_sdk
+  fi
+fi
+
+if [[ ! -d "${SDK_DIR}/thirdparty/motor_controller" ]]; then
   echo "ERROR: Official R1-7A SDK not found at: ${SDK_DIR}" >&2
-  echo "Pass it as the first argument or set R1_SDK_DIR." >&2
+  echo "Run 'git submodule update --init --recursive' or pass R1_SDK_DIR." >&2
   exit 1
 fi
 

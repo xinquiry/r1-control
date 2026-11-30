@@ -1,7 +1,7 @@
 # Unitree R1-7A multi-arm + Dex1-1 gripper configuration.
 # Paths relative to repo root are resolved automatically.
 
-sdk_dir: /home/xy/arm/r1-7a_upstream
+sdk_dir: third_party/r1-7a_sdk
 
 defaults:
   baudrate: 6000000
@@ -41,14 +41,14 @@ arms:
     side: left
     enabled: false
     port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTB62K8L-if00-port0
-    calibration: /home/xy/arm/r1-7a_upstream/config/joint_calib_left.txt
+    calibration: third_party/r1-7a_sdk/config/joint_calib_left.txt
     urdf: assets/urdf/r1_left.urdf
 
   arm2:
     side: left
     enabled: true
     port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBFJAAO-if00-port0
-    calibration: /home/xy/arm/r1-7a_upstream/config/joint_calib_left.txt
+    calibration: third_party/r1-7a_sdk/config/joint_calib_left.txt
     urdf: assets/urdf/r1_left.urdf
     camera: /dev/v4l/by-id/usb-JR0001_JR0001_JR0001-video-index0
 
@@ -56,13 +56,13 @@ arms:
     side: right
     enabled: true
     port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBNVS3Y-if00-port0
-    calibration: /home/xy/arm/r1-7a_upstream/config/joint_calib_right.txt
+    calibration: third_party/r1-7a_sdk/config/joint_calib_right.txt
     urdf: assets/urdf/r1_right.urdf
 
   arm4:
     side: right
     enabled: true
     port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBS3EP4-if00-port0
-    calibration: /home/xy/arm/r1-7a_upstream/config/joint_calib_right.txt
+    calibration: third_party/r1-7a_sdk/config/joint_calib_right.txt
     urdf: assets/urdf/r1_right.urdf
     camera: /dev/v4l/by-id/usb-JR0002_JR0002_JR0002-video-index0

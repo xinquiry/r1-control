@@ -93,7 +93,10 @@ def load_config(path: str | Path | None = None) -> SystemConfig:
     cfg_path = Path(path or os.environ.get("R1_CONFIG", root / "config" / "arms.yaml"))
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     defaults = raw.get("defaults", {}) or {}
-    sdk_dir = Path(os.environ.get("R1_SDK_DIR", raw.get("sdk_dir", "/home/xy/arm/r1-7a_upstream")))
+    sdk_dir = _resolve_path(
+        os.environ.get("R1_SDK_DIR", raw.get("sdk_dir", "third_party/r1-7a_sdk")),
+        root,
+    )
 
     arms: dict[str, ArmConfig] = {}
     for name, item in (raw.get("arms") or {}).items():
