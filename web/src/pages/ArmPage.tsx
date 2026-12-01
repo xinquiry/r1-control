@@ -6,6 +6,7 @@ import {
   Gamepad2,
   GripHorizontal,
   Hand,
+  Home,
   Keyboard,
   Plug,
   Power,
@@ -170,6 +171,15 @@ export function ArmPage({
     }
   };
 
+  const goHome = async () => {
+    try {
+      await postApi(`/api/arms/${arm.name}/home`);
+      onNotify(t("arm.homing"));
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const clearFaults = async () => {
     try {
       await postApi(`/api/arms/${arm.name}/clear-faults`);
@@ -253,8 +263,18 @@ export function ArmPage({
           })}
         </div>
 
-        {/* Right Controls: Reset Layout + Connect */}
+        {/* Right Controls: Home + Reset Layout + Connect */}
         <div className="flex items-center gap-2">
+          <button
+            disabled={!arm.connected || busy}
+            onClick={goHome}
+            title={t("arm.homeHint")}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 dark:bg-sky-500/15 dark:hover:bg-sky-500/25 border border-sky-200 dark:border-sky-500/30 text-xs font-semibold text-sky-700 dark:text-sky-300 transition disabled:opacity-35"
+          >
+            <Home className="w-3.5 h-3.5" />
+            <span>{t("arm.home")}</span>
+          </button>
+
           <button
             onClick={resetLayout}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 transition"

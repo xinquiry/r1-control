@@ -85,3 +85,65 @@ def test_gripper_power_on_open_wrap_alignment():
         assert st_half["gripper"]["q_rad"] < -2.5
     finally:
         ctrl.disconnect()
+
+
+def test_velocity_teleop_no_orientation_windup_and_reanchor():
+    """Continuous rotation into wrist limits must stay leashed and re-anchor on stop."""
+    cfg = load_config()
+    ctrl = ArmController(cfg.get_arm("arm4"), mock=True)
+    try:
+        ctrl.connect()
+        ctrl.set_mode(ControlMode.CARTESIAN)
+        # Pitch continuously into wrist limit
+        for _ in range(15):
+            ctrl.set_cartesian_velocity([0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+            time.sleep(0.08)
+        with ctrl._lock:
+            fk_now = ctrl.kin.fk(ctrl._q_cmd)
+            ori_err_deg = math.degrees(
+                ctrl.kin.orientation_error_rad(ctrl._cart_rot, fk_now.rotation)
+            )
+        assert ori_err_deg <= 16.5, f"Orientation wound up to {ori_err_deg:.1f} deg"
+
+        # Stop velocity -> target must re-anchor cleanly with zero residual lag
+        ctrl.set_cartesian_velocity([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        time.sleep(0.06)
+        with ctrl._lock:
+            fk_stop = ctrl.kin.fk(ctrl._q_cmd)
+            pos_lag = float(np.linalg.norm(ctrl._cart_pos - fk_stop.position))
+            rot_lag = math.degrees(ctrl.kin.orientation_error_rad(ctrl._cart_rot, fk_stop.rotation))
+        assert pos_lag < 1e-3
+        assert rot_lag < 0.5
+    finally:
+        ctrl.disconnect()
+
+
+def test_escape_multi_joint_limit_corner_and_go_home():
+    """Even from a 6-joint-pinned corner, Cartesian jog escapes and go_home returns cleanly."""
+    cfg = load_config()
+    q_stuck = [0.2944, 3.12415, -0.33155, 0.01745, -2.25155, 0.76755, -1.55355]
+    ctrl = ArmController(
+        cfg.get_arm("arm4"),
+        bus_factory=lambda c: MockBus(c, initial_q=q_stuck),
+    )
+    try:
+        st0 = ctrl.connect()
+        start_x = st0["tcp"]["xyz_m"][0]
+        ctrl.set_mode(ControlMode.CARTESIAN)
+        for _ in range(15):
+            ctrl.set_cartesian_velocity([0.20, 0.0, 0.0, 0.0, 0.0, 0.0])
+            time.sleep(0.08)
+        ctrl.set_cartesian_velocity([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        st_after = ctrl.state_dict()
+        assert st_after["tcp"]["xyz_m"][0] - start_x > 0.03
+
+        # Go Home smoothly moves back toward +X-aligned posture_ref in JOINT mode
+        st_home = ctrl.go_home()
+        assert st_home["mode"] == "joint"
+        time.sleep(0.25)
+        q_mid = np.array([j["q_rad"] for j in ctrl.state_dict()["joints"]])
+        assert np.linalg.norm(q_mid - ctrl.kin.posture_ref) < np.linalg.norm(
+            np.array(q_stuck) - ctrl.kin.posture_ref
+        )
+    finally:
+        ctrl.disconnect()

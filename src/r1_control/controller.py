@@ -61,6 +61,9 @@ class ArmController:
         self._cart_vel = np.zeros(6, dtype=float)  # [vx, vy, vz, wx, wy, wz]
         self._cart_vel_stamp = 0.0
         self._cart_vel_timeout_s = 0.35
+        self._vel_teleop_active = False
+        self._was_translating = False
+        self._was_rotating = False
 
         # Gripper command state (motor-frame output radians + 2*pi power-on wrap offset)
         self._gripper_detected = False
@@ -133,6 +136,9 @@ class ArmController:
             self._cart_pos = fk0.position.copy()
             self._cart_rot = fk0.rotation.copy()
             self._cart_vel[:] = 0.0
+            self._vel_teleop_active = False
+            self._was_translating = False
+            self._was_rotating = False
             self._gripper_detected = bool(snap.gripper_ready)
             self._gripper_active = False
             self._gripper_wrap_offset = 0.0
@@ -171,6 +177,9 @@ class ArmController:
                     self._bus = None
             self._mode = ControlMode.DISCONNECTED
             self._cart_vel[:] = 0.0
+            self._vel_teleop_active = False
+            self._was_translating = False
+            self._was_rotating = False
             self._gripper_active = False
 
     def set_mode(self, mode: ControlMode | str) -> dict:
@@ -180,6 +189,9 @@ class ArmController:
             if target_mode == ControlMode.IDLE:
                 self._mode = ControlMode.IDLE
                 self._cart_vel[:] = 0.0
+                self._vel_teleop_active = False
+                self._was_translating = False
+                self._was_rotating = False
                 self._fault_reason = None
                 return self.state_dict()
 
@@ -194,13 +206,37 @@ class ArmController:
             self._cart_pos = fk_now.position.copy()
             self._cart_rot = fk_now.rotation.copy()
             self._cart_vel[:] = 0.0
+            self._vel_teleop_active = False
+            self._was_translating = False
+            self._was_rotating = False
             self._fault_reason = None
             self._mode = target_mode
+            return self.state_dict()
+
+    def go_home(self) -> dict:
+        """Smoothly move in joint space back to the natural +X-aligned home posture."""
+        with self._lock:
+            self._require_connected_locked()
+            if self._snapshot is None:
+                raise RuntimeError(f"{self.name}: no feedback snapshot available")
+            q_now = np.array([fb.q for fb in self._snapshot.arm], dtype=float)
+            if self._mode in (ControlMode.IDLE, ControlMode.GUIDE, ControlMode.FAULT):
+                self._q_cmd = q_now.copy()
+            self._q_goal = self.kin.posture_ref.copy()
+            self._cart_vel[:] = 0.0
+            self._vel_teleop_active = False
+            self._was_translating = False
+            self._was_rotating = False
+            self._fault_reason = None
+            self._mode = ControlMode.JOINT
             return self.state_dict()
 
     def estop(self, reason: str = "Emergency stop requested") -> dict:
         with self._lock:
             self._cart_vel[:] = 0.0
+            self._vel_teleop_active = False
+            self._was_translating = False
+            self._was_rotating = False
             self._gripper_active = False
             if self._bus is not None and self._bus.is_open():
                 self._mode = ControlMode.IDLE
@@ -284,6 +320,9 @@ class ArmController:
             if rpy_rad is not None:
                 self._cart_rot = self.kin.rpy_to_matrix(rpy_rad)
             self._cart_vel[:] = 0.0
+            self._vel_teleop_active = False
+            self._was_translating = False
+            self._was_rotating = False
             return self.state_dict()
 
     def jog_cartesian_delta(
@@ -300,6 +339,9 @@ class ArmController:
             if np.linalg.norm(dr) > 0.0:
                 self._cart_rot = pin.exp3(dr) @ self._cart_rot
             self._cart_vel[:] = 0.0
+            self._vel_teleop_active = False
+            self._was_translating = False
+            self._was_rotating = False
             return self.state_dict()
 
     def set_cartesian_velocity(self, twist: Sequence[float]) -> bool:
@@ -316,6 +358,7 @@ class ArmController:
                 return False
             self._cart_vel = self._rotate_operator_twist(np.asarray(twist, dtype=float))
             self._cart_vel_stamp = time.monotonic()
+            self._vel_teleop_active = True
             return True
 
     def preview_ik(
@@ -471,53 +514,118 @@ class ArmController:
                             0.07 * (1.0 - sing_scale) if min_sv < 0.02 else 0.0
                         )
 
-                        jogging = bool(np.any(self._cart_vel != 0.0))
+                        fk_cmd = self.kin.fk(self._q_cmd)
+                        v_lin = self._cart_vel[:3] * self._speed_scale * sing_scale
+                        v_ang = self._cart_vel[3:] * self._speed_scale * sing_scale
+                        v_norm = float(np.linalg.norm(v_lin))
+                        w_norm = float(np.linalg.norm(v_ang))
+                        has_v = v_norm > 1e-6
+                        has_w = w_norm > 1e-6
+                        jogging = has_v or has_w
+
+                        # In continuous velocity teleop, re-anchor immediately on falling edges
+                        # so releasing the stick/keys leaves zero residual position/orientation windup.
+                        if self._vel_teleop_active:
+                            if not has_v and self._was_translating:
+                                self._cart_pos = fk_cmd.position.copy()
+                            if not has_w and self._was_rotating:
+                                self._cart_rot = fk_cmd.rotation.copy()
+                            if not jogging:
+                                self._cart_pos = fk_cmd.position.copy()
+                                self._cart_rot = fk_cmd.rotation.copy()
+                                self._vel_teleop_active = False
+                                self._workspace_clamped = False
+                                self._floor_clamped = False
+                        self._was_translating = has_v
+                        self._was_rotating = has_w
+
                         self._floor_clamped = False
                         if jogging:
-                            v_lin = self._cart_vel[:3] * self._speed_scale * sing_scale
-                            v_ang = self._cart_vel[3:] * self._speed_scale * sing_scale
+                            # Cancel opposing windup immediately when operator reverses direction.
+                            if has_v:
+                                v_dir = v_lin / v_norm
+                                pos_lag = self._cart_pos - fk_cmd.position
+                                proj_v = float(np.dot(pos_lag, v_dir))
+                                if proj_v < 0.0:
+                                    self._cart_pos = self._cart_pos - proj_v * v_dir
+                            if has_w:
+                                w_dir = v_ang / w_norm
+                                rot_lag = pin.log3(self._cart_rot @ fk_cmd.rotation.T)
+                                proj_w = float(np.dot(rot_lag, w_dir))
+                                if proj_w < 0.0:
+                                    self._cart_rot = (
+                                        pin.exp3(rot_lag - proj_w * w_dir) @ fk_cmd.rotation
+                                    )
+
                             next_pos = self._cart_pos + v_lin * dt
                             if next_pos[2] < self.config.workspace_min_z_m:
                                 next_pos[2] = self.config.workspace_min_z_m
                                 self._floor_clamped = True
+                            # Gentle base-column keep-out (r >= 0.14m when z < 0.22m): prevents
+                            # folding the arm inside its own base pillar while always allowing escape.
+                            if next_pos[2] < 0.22:
+                                r_now = math.hypot(
+                                    float(self._cart_pos[0]), float(self._cart_pos[1])
+                                )
+                                r_next = math.hypot(float(next_pos[0]), float(next_pos[1]))
+                                if r_next < 0.14 and r_next < r_now and r_next > 1e-6:
+                                    keep_r = max(r_now, 0.14) if r_now >= 0.14 else r_now
+                                    next_pos[0] *= keep_r / r_next
+                                    next_pos[1] *= keep_r / r_next
                             self._cart_pos = next_pos
-                            if np.linalg.norm(v_ang) > 0.0:
+                            if has_w:
                                 self._cart_rot = pin.exp3(v_ang * dt) @ self._cart_rot
 
-                        # Only run Pink IK when actively moving or tracking a pose delta;
-                        # keeps the arm rock-still when no key is pressed.
-                        fk_cmd = self.kin.fk(self._q_cmd)
+                        # Only run Pink IK when actively moving or tracking an explicit pose goal;
+                        # keeps the arm rock-still when idle.
                         pos_err = float(np.linalg.norm(self._cart_pos - fk_cmd.position))
                         rot_err = self.kin.orientation_error_rad(self._cart_rot, fk_cmd.rotation)
                         if jogging or pos_err > 5e-4 or rot_err > math.radians(0.25):
+                            ori_cost = self.kin.default_orientation_cost
+                            # When >= 2 joints are pinned near limits during pure linear jog,
+                            # temporarily relax orientation stiffness & bleed stale rotation lag
+                            # so the arm can always unfold and escape cleanly.
+                            if (
+                                self._vel_teleop_active
+                                and has_v
+                                and not has_w
+                                and len(self.kin.near_limits(self._q_cmd, warn_deg=2.0)) >= 2
+                            ):
+                                ori_cost = min(ori_cost, 0.025)
+                                rot_lag = pin.log3(self._cart_rot @ fk_cmd.rotation.T)
+                                self._cart_rot = pin.exp3(rot_lag * 0.90) @ fk_cmd.rotation
+
                             q_ik = self.kin.solve_ik_step(
                                 self._q_cmd,
                                 self._cart_pos,
                                 self._cart_rot,
                                 dt=dt,
+                                orientation_cost=ori_cost,
                                 damping=adaptive_damping,
                             )
-                            margin = math.radians(self.config.joint_limit_margin_deg)
-                            soft_lo = self.kin.lower_limits + margin
-                            soft_hi = self.kin.upper_limits - margin
-                            # Only enforce soft margin on joints already inside the safe interior
-                            # so a parked joint starting slightly past 0 deg can still smoothly enter.
-                            q_safe = q_ik.copy()
-                            for i in range(7):
-                                if self._q_cmd[i] >= soft_lo[i]:
-                                    q_safe[i] = max(q_safe[i], soft_lo[i])
-                                if self._q_cmd[i] <= soft_hi[i]:
-                                    q_safe[i] = min(q_safe[i], soft_hi[i])
-                            delta = q_safe - self._q_cmd
+                            delta = q_ik - self._q_cmd
                             self._q_cmd = self._q_cmd + np.clip(delta, -max_step, max_step)
 
-                        # 8 cm workspace leash: gives Pink full authority to reach physical limits
-                        # while preventing target windup past workspace boundaries.
-                        diff = self._cart_pos - self._fk.position
-                        dist = float(np.linalg.norm(diff))
-                        if dist > 0.08:
-                            self._cart_pos = self._fk.position + 0.08 * (diff / dist)
-                            self._workspace_clamped = True
+                        # Velocity teleop leash: keep BOTH position (<= 5 cm) and orientation
+                        # (<= 15 deg) bounded around fk_cmd so hitting a joint limit never causes
+                        # target windup or deadlocks. Explicit absolute pose goals stay unleached.
+                        if self._vel_teleop_active:
+                            fk_after = self.kin.fk(self._q_cmd)
+                            clamped = False
+                            diff = self._cart_pos - fk_after.position
+                            dist = float(np.linalg.norm(diff))
+                            if dist > 0.05:
+                                self._cart_pos = fk_after.position + 0.05 * (diff / dist)
+                                clamped = True
+                            rvec = pin.log3(self._cart_rot @ fk_after.rotation.T)
+                            rang = float(np.linalg.norm(rvec))
+                            max_rot_leash = math.radians(15.0)
+                            if rang > max_rot_leash:
+                                self._cart_rot = (
+                                    pin.exp3(rvec * (max_rot_leash / rang)) @ fk_after.rotation
+                                )
+                                clamped = True
+                            self._workspace_clamped = clamped
                         else:
                             self._workspace_clamped = False
 

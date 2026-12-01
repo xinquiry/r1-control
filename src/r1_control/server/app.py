@@ -251,6 +251,14 @@ def create_app(manager: ArmManager) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/arms/{name}/home")
+    async def go_home(name: str):
+        ctrl = _get_arm_or_404(manager, name)
+        try:
+            return ctrl.go_home()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/arms/{name}/joints")
     async def set_joints(name: str, req: JointTargetRequest):
         ctrl = _get_arm_or_404(manager, name)

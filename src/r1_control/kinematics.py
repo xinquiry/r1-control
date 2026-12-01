@@ -55,6 +55,7 @@ class ArmKinematics:
         orientation_cost: float = 0.15,
         posture_cost: float = 0.003,
         damping: float = 0.01,
+        joint_limit_margin_deg: float = 1.0,
         solver: str = "daqp",
     ) -> None:
         self.urdf_path = Path(urdf_path)
@@ -86,7 +87,13 @@ class ArmKinematics:
         self.solver = solver
         self.lower_limits = np.array(self.model.lowerPositionLimit, dtype=float)
         self.upper_limits = np.array(self.model.upperPositionLimit, dtype=float)
-        self.posture_ref = self.clamp_q(posture_ref_rad, margin=1e-3)
+        margin_rad = max(0.0, math.radians(float(joint_limit_margin_deg)))
+        # Keep soft limits strictly feasible (never invert bounds if a joint has narrow span).
+        half_span = np.maximum(0.0, 0.5 * (self.upper_limits - self.lower_limits) - 1e-3)
+        eff_margin = np.minimum(margin_rad, half_span)
+        self.soft_lower_limits = self.lower_limits + eff_margin
+        self.soft_upper_limits = self.upper_limits - eff_margin
+        self.posture_ref = self.clamp_q(posture_ref_rad, margin=max(1e-3, margin_rad))
         self.default_position_cost = float(position_cost)
         self.default_orientation_cost = float(orientation_cost)
         self.default_posture_cost = float(posture_cost)
@@ -94,7 +101,14 @@ class ArmKinematics:
         self._frame_ids = {
             name: self.model.getFrameId(name) for name in LINK_NAMES if self.model.existFrame(name)
         }
-        self._config_limit = ConfigurationLimit(self.model, config_limit_gain=0.5)
+        # Give Pink a dedicated model copy with the soft safety margin baked directly into
+        # its configuration bounds so the QP redistributes velocity to free joints instead
+        # of pushing into a post-clamp wall.
+        self._pink_model = self.model.copy()
+        self._pink_model.lowerPositionLimit = self.soft_lower_limits.copy()
+        self._pink_model.upperPositionLimit = self.soft_upper_limits.copy()
+        self._pink_data = self._pink_model.createData()
+        self._config_limit = ConfigurationLimit(self._pink_model, config_limit_gain=0.5)
 
     @classmethod
     def from_config(cls, cfg: ArmConfig) -> ArmKinematics:
@@ -109,6 +123,7 @@ class ArmKinematics:
             orientation_cost=cfg.ik.orientation_cost,
             posture_cost=cfg.ik.posture_cost,
             damping=cfg.ik.damping,
+            joint_limit_margin_deg=cfg.joint_limit_margin_deg,
         )
 
     def clamp_q(self, q: Sequence[float], margin: float = 0.0) -> np.ndarray:
@@ -208,10 +223,14 @@ class ArmKinematics:
         q_posture: Sequence[float] | None = None,
     ) -> np.ndarray:
         """Compute one differential Pink QP IK step with fixed ergonomic nullspace anchor."""
-        # Clamp seed strictly inside URDF bounds so Pink's QP stays feasible even if
+        # Clamp seed strictly inside Pink's soft bounds so the QP stays feasible even if
         # a parked physical joint starts slightly past a soft zero limit (e.g. J4 ~ -4 deg).
-        q_seed = self.clamp_q(q_current, margin=1e-4)
-        cfg = pink.Configuration(self.model, self.data, q_seed)
+        q_seed = np.clip(
+            np.asarray(q_current, dtype=float),
+            self.soft_lower_limits + 1e-4,
+            self.soft_upper_limits - 1e-4,
+        )
+        cfg = pink.Configuration(self._pink_model, self._pink_data, q_seed)
 
         pos_c = self.default_position_cost if position_cost is None else position_cost
         ori_c = self.default_orientation_cost if orientation_cost is None else orientation_cost
@@ -232,7 +251,13 @@ class ArmKinematics:
         # drifting with q_seed, keeping motions smooth and human-like.
         posture_task = PostureTask(cost=post_c)
         posture_ref = (
-            self.posture_ref if q_posture is None else self.clamp_q(q_posture, margin=1e-4)
+            self.posture_ref
+            if q_posture is None
+            else np.clip(
+                np.asarray(q_posture, dtype=float),
+                self.soft_lower_limits + 1e-4,
+                self.soft_upper_limits - 1e-4,
+            )
         )
         posture_task.set_target(posture_ref)
 
@@ -245,7 +270,7 @@ class ArmKinematics:
             limits=[self._config_limit],
         )
         cfg.integrate_inplace(velocity, dt)
-        return self.clamp_q(cfg.q)
+        return np.clip(cfg.q, self.soft_lower_limits, self.soft_upper_limits)
 
     def solve_ik(
         self,
