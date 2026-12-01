@@ -282,9 +282,9 @@ class ArmKinematics:
                 frame=frame,
                 position_cost=position_cost,
                 orientation_cost=orientation_cost,
-                posture_cost=0.015,
+                posture_cost=1e-3,
                 damping=1e-3,
-                q_posture=self.posture_ref,
+                q_posture=q_seed,
             )
             cur = self.fk(q, frame=frame)
             pos_err = float(np.linalg.norm(tgt_pos - cur.position))

@@ -18,13 +18,13 @@ class MockBus:
     def __init__(
         self,
         config: ArmConfig,
-        initial_q: Sequence[float] = DEFAULT_READY_Q,
+        initial_q: Sequence[float] | None = None,
         initial_gripper_q: float = 2.6,
     ) -> None:
         self.config = config
         self._lock = threading.Lock()
         self._opened = False
-        self._q = list(initial_q)
+        self._q = list(config.ik.posture_ref_rad if initial_q is None else initial_q)
         self._dq = [0.0] * 7
         self._tau = [0.0] * 7
         self._mode = [0] * 7

@@ -23,7 +23,7 @@ defaults:
   gravity_comp_scale: 1.0
   # Pinocchio + Pink QP IK parameters (light nullspace posture regularization so full workspace is reachable).
   ik:
-    posture_ref_rad: [0.0, 1.05, 0.35, 1.35, 0.0, 0.0, 0.0]
+    posture_ref_rad: [1.5708, 1.50, 0.0, 1.40, 0.0, 0.0, 0.0]
     position_cost: 1.0
     orientation_cost: 0.15
     posture_cost: 0.003
@@ -71,6 +71,8 @@ arms:
     port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBNVS3Y-if00-port0
     calibration: third_party/r1-7a_sdk/config/joint_calib_right.txt
     urdf: assets/urdf/r1_right.urdf
+    ik:
+      posture_ref_rad: [-1.5708, 1.50, 0.0, 1.40, 0.0, 0.0, 0.0]
 
   arm4:
     side: right
@@ -79,3 +81,5 @@ arms:
     calibration: third_party/r1-7a_sdk/config/joint_calib_right.txt
     urdf: assets/urdf/r1_right.urdf
     camera: /dev/v4l/by-id/usb-JR0002_JR0002_JR0002-video-index0
+    ik:
+      posture_ref_rad: [-1.5708, 1.50, 0.0, 1.40, 0.0, 0.0, 0.0]

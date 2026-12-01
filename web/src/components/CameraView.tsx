@@ -70,10 +70,10 @@ function VirtualWristCamera({
     scene.add(grid);
     scene.add(new THREE.AxesHelper(0.15));
 
-    const propGeo = new THREE.BoxGeometry(0.045, 0.045, 0.045);
+    const propGeo = new THREE.BoxGeometry(0.05, 0.05, 0.05);
     const propMat = new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.4 });
     const prop = new THREE.Mesh(propGeo, propMat);
-    prop.position.set(0.16, -0.14, 0.0225);
+    prop.position.set(0.5, 0.0, 0.025);
     scene.add(prop);
 
     // Wrist-mounted Dex1 fingers + eye-in-hand camera rig
