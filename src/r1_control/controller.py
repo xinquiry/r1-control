@@ -460,14 +460,15 @@ class ArmController:
                         if now - self._cart_vel_stamp > self._cart_vel_timeout_s:
                             self._cart_vel[:] = 0.0
 
-                        # Singularity & limit awareness: slow down and increase damping near singularities.
+                        # Singularity & limit awareness: only dampen right at real singularities
+                        # (for R1-7A, healthy workspace min_sv is ~0.04..0.13; true singularity is <0.02).
                         min_sv = self.kin.min_singular_value(self._q_cmd)
                         self._min_sv = min_sv
                         sing_scale = (
-                            float(np.clip(min_sv / 0.06, 0.25, 1.0)) if min_sv < 0.06 else 1.0
+                            float(np.clip(min_sv / 0.02, 0.35, 1.0)) if min_sv < 0.02 else 1.0
                         )
                         adaptive_damping = self.kin.default_damping + (
-                            0.12 * (1.0 - sing_scale) if min_sv < 0.06 else 0.0
+                            0.07 * (1.0 - sing_scale) if min_sv < 0.02 else 0.0
                         )
 
                         jogging = bool(np.any(self._cart_vel != 0.0))
@@ -510,12 +511,12 @@ class ArmController:
                             delta = q_safe - self._q_cmd
                             self._q_cmd = self._q_cmd + np.clip(delta, -max_step, max_step)
 
-                        # Tight 4 cm workspace leash: stops target runaway at workspace/limit edge
-                        # so reversing direction responds immediately.
+                        # 8 cm workspace leash: gives Pink full authority to reach physical limits
+                        # while preventing target windup past workspace boundaries.
                         diff = self._cart_pos - self._fk.position
                         dist = float(np.linalg.norm(diff))
-                        if dist > 0.04:
-                            self._cart_pos = self._fk.position + 0.04 * (diff / dist)
+                        if dist > 0.08:
+                            self._cart_pos = self._fk.position + 0.08 * (diff / dist)
                             self._workspace_clamped = True
                         else:
                             self._workspace_clamped = False
@@ -618,7 +619,7 @@ class ArmController:
                 "camera": self.config.camera,
                 "safety": {
                     "min_singular_value": round(self._min_sv, 4),
-                    "near_singularity": bool(self._min_sv < 0.055),
+                    "near_singularity": bool(self._min_sv < 0.02),
                     "near_limits": self.kin.near_limits([fb.q for fb in snap.arm])
                     if snap is not None
                     else [],

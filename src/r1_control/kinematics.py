@@ -52,9 +52,9 @@ class ArmKinematics:
         tcp_offset_rpy_rad: Sequence[float] = (0.0, 0.0, 0.0),
         posture_ref_rad: Sequence[float] = (0.0, 1.05, 0.35, 1.35, 0.0, 0.0, 0.0),
         position_cost: float = 1.0,
-        orientation_cost: float = 0.25,
-        posture_cost: float = 0.08,
-        damping: float = 0.03,
+        orientation_cost: float = 0.15,
+        posture_cost: float = 0.003,
+        damping: float = 0.01,
         solver: str = "daqp",
     ) -> None:
         self.urdf_path = Path(urdf_path)
@@ -127,7 +127,7 @@ class ArmKinematics:
         svs = np.linalg.svd(jac, compute_uv=False)
         return float(svs[-1]) if len(svs) else 0.0
 
-    def near_limits(self, q: Sequence[float], warn_deg: float = 8.0) -> list[dict]:
+    def near_limits(self, q: Sequence[float], warn_deg: float = 4.0) -> list[dict]:
         """List joints within `warn_deg` of URDF lower/upper limits."""
         out: list[dict] = []
         warn_rad = math.radians(warn_deg)

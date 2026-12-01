@@ -16,18 +16,18 @@ defaults:
   max_tracking_error_rad: 0.6
   max_temperature_c: 65
   feedback_timeout_s: 0.5
-  joint_limit_margin_deg: 3.0
-  workspace_min_z_m: 0.02
+  joint_limit_margin_deg: 1.0
+  workspace_min_z_m: -0.05
   # Gravity compensation (optional, uses Pinocchio RNEA with URDF + Dex1 payload).
   gravity_comp_enabled: true
   gravity_comp_scale: 1.0
-  # Pinocchio + Pink QP IK parameters (fixed natural elbow posture prevents 7-DoF drift).
+  # Pinocchio + Pink QP IK parameters (light nullspace posture regularization so full workspace is reachable).
   ik:
     posture_ref_rad: [0.0, 1.05, 0.35, 1.35, 0.0, 0.0, 0.0]
     position_cost: 1.0
-    orientation_cost: 0.25
-    posture_cost: 0.08
-    damping: 0.03
+    orientation_cost: 0.15
+    posture_cost: 0.003
+    damping: 0.01
   # Optional yaw rotation (deg) aligning operator WASD forward/left with base_link frame.
   operator_yaw_deg: 0.0
   # Dex1-1 gripper mounted on the same RS-485 bus at motor_id=7.
