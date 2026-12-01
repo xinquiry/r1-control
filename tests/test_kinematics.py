@@ -51,3 +51,16 @@ def test_gravity_torque_finite_and_nonzero():
     assert tau.shape == (7,)
     assert np.all(np.isfinite(tau))
     assert np.linalg.norm(tau) > 0.1
+
+
+def test_singularity_and_limit_diagnostics():
+    cfg = load_config()
+    kin = ArmKinematics.from_config(cfg.get_arm("arm4"))
+    q_good = np.array([0.0, 1.05, 0.35, 1.35, 0.0, 0.0, 0.0])
+    assert kin.min_singular_value(q_good) > 0.05
+    assert kin.near_limits(q_good) == []
+
+    q_edge = np.array([0.0, 3.10, 0.35, 0.02, 0.0, 0.0, 0.0])
+    near = kin.near_limits(q_edge)
+    joints = {item["joint"] for item in near}
+    assert "J2" in joints and "J4" in joints

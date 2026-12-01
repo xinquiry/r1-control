@@ -51,6 +51,7 @@ class ArmController:
         self._fault_reason: str | None = None
         self._snapshot: BusSnapshot | None = None
         self._fk: FKResult | None = None
+        self._default_fk: FKResult = self.kin.fk(self.kin.posture_ref)
 
         # Arm command state (radians, URDF frame)
         self._q_cmd = np.zeros(7, dtype=float)
@@ -68,11 +69,14 @@ class ArmController:
         self._gripper_q_cmd = config.gripper.open_rad
         self._gripper_q_goal = config.gripper.open_rad
 
-        # Runtime adjustable tuning
+        # Runtime adjustable tuning & live safety flags
         self._speed_scale = 0.5  # scales max_joint_speed_rad_s in (0.05 .. 1.0)
         self._gravity_enabled = config.gravity_comp_enabled
         self._gravity_scale = config.gravity_comp_scale
         self._operator_yaw_deg = config.operator_yaw_deg
+        self._min_sv = 1.0
+        self._workspace_clamped = False
+        self._floor_clamped = False
 
     @property
     def name(self) -> str:
@@ -455,11 +459,27 @@ class ArmController:
                         # Auto-zero continuous velocity if client stopped streaming (deadman watchdog).
                         if now - self._cart_vel_stamp > self._cart_vel_timeout_s:
                             self._cart_vel[:] = 0.0
+
+                        # Singularity & limit awareness: slow down and increase damping near singularities.
+                        min_sv = self.kin.min_singular_value(self._q_cmd)
+                        self._min_sv = min_sv
+                        sing_scale = (
+                            float(np.clip(min_sv / 0.06, 0.25, 1.0)) if min_sv < 0.06 else 1.0
+                        )
+                        adaptive_damping = self.kin.default_damping + (
+                            0.12 * (1.0 - sing_scale) if min_sv < 0.06 else 0.0
+                        )
+
                         jogging = bool(np.any(self._cart_vel != 0.0))
+                        self._floor_clamped = False
                         if jogging:
-                            v_lin = self._cart_vel[:3] * self._speed_scale
-                            v_ang = self._cart_vel[3:] * self._speed_scale
-                            self._cart_pos = self._cart_pos + v_lin * dt
+                            v_lin = self._cart_vel[:3] * self._speed_scale * sing_scale
+                            v_ang = self._cart_vel[3:] * self._speed_scale * sing_scale
+                            next_pos = self._cart_pos + v_lin * dt
+                            if next_pos[2] < self.config.workspace_min_z_m:
+                                next_pos[2] = self.config.workspace_min_z_m
+                                self._floor_clamped = True
+                            self._cart_pos = next_pos
                             if np.linalg.norm(v_ang) > 0.0:
                                 self._cart_rot = pin.exp3(v_ang * dt) @ self._cart_rot
 
@@ -474,15 +494,31 @@ class ArmController:
                                 self._cart_pos,
                                 self._cart_rot,
                                 dt=dt,
+                                damping=adaptive_damping,
                             )
-                            delta = q_ik - self._q_cmd
+                            margin = math.radians(self.config.joint_limit_margin_deg)
+                            soft_lo = self.kin.lower_limits + margin
+                            soft_hi = self.kin.upper_limits - margin
+                            # Only enforce soft margin on joints already inside the safe interior
+                            # so a parked joint starting slightly past 0 deg can still smoothly enter.
+                            q_safe = q_ik.copy()
+                            for i in range(7):
+                                if self._q_cmd[i] >= soft_lo[i]:
+                                    q_safe[i] = max(q_safe[i], soft_lo[i])
+                                if self._q_cmd[i] <= soft_hi[i]:
+                                    q_safe[i] = min(q_safe[i], soft_hi[i])
+                            delta = q_safe - self._q_cmd
                             self._q_cmd = self._q_cmd + np.clip(delta, -max_step, max_step)
-                        # Keep target pose softly synced if IK saturated at workspace boundary.
-                        if np.linalg.norm(self._cart_pos - self._fk.position) > 0.20:
-                            self._cart_pos = self._fk.position + 0.20 * (
-                                (self._cart_pos - self._fk.position)
-                                / np.linalg.norm(self._cart_pos - self._fk.position)
-                            )
+
+                        # Tight 4 cm workspace leash: stops target runaway at workspace/limit edge
+                        # so reversing direction responds immediately.
+                        diff = self._cart_pos - self._fk.position
+                        dist = float(np.linalg.norm(diff))
+                        if dist > 0.04:
+                            self._cart_pos = self._fk.position + 0.04 * (diff / dist)
+                            self._workspace_clamped = True
+                        else:
+                            self._workspace_clamped = False
 
                     arm_cmds = [
                         MotorCommand(
@@ -580,6 +616,16 @@ class ArmController:
                 "gravity_scale": round(self._gravity_scale, 3),
                 "operator_yaw_deg": round(self._operator_yaw_deg, 1),
                 "camera": self.config.camera,
+                "safety": {
+                    "min_singular_value": round(self._min_sv, 4),
+                    "near_singularity": bool(self._min_sv < 0.055),
+                    "near_limits": self.kin.near_limits([fb.q for fb in snap.arm])
+                    if snap is not None
+                    else [],
+                    "workspace_clamped": self._workspace_clamped,
+                    "floor_clamped": self._floor_clamped,
+                    "min_z_m": self.config.workspace_min_z_m,
+                },
                 "limits": {
                     "lower_rad": self.kin.lower_limits.tolist(),
                     "upper_rad": self.kin.upper_limits.tolist(),
@@ -613,8 +659,17 @@ class ArmController:
                         for v in pin.rpy.matrixToRpy(self._cart_rot)
                     ],
                     "links": fk.link_positions,
+                    "link_poses": fk.link_poses,
                 }
                 if fk is not None
-                else None,
+                else {
+                    "xyz_m": [round(float(v), 5) for v in self._default_fk.position],
+                    "rpy_rad": [round(float(v), 5) for v in self._default_fk.rpy],
+                    "rpy_deg": [round(math.degrees(float(v)), 2) for v in self._default_fk.rpy],
+                    "target_xyz_m": None,
+                    "target_rpy_deg": None,
+                    "links": self._default_fk.link_positions,
+                    "link_poses": self._default_fk.link_poses,
+                },
                 "gripper": gripper_info,
             }

@@ -1,3 +1,6 @@
 [submodule "third_party/r1-7a_sdk"]
 	path = third_party/r1-7a_sdk
 	url = https://github.com/unitreerobotics/r1-7a_sdk.git
+[submodule "third_party/dex1_1_service"]
+	path = third_party/dex1_1_service
+	url = https://github.com/unitreerobotics/dex1_1_service.git

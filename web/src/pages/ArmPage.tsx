@@ -1,18 +1,37 @@
-import { AlertTriangle, ArrowLeft, Plug, Power, ShieldOff } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Box,
+  Camera,
+  Gamepad2,
+  GripHorizontal,
+  Hand,
+  Keyboard,
+  Plug,
+  Power,
+  RotateCcw,
+  ShieldOff,
+  Sliders,
+} from "lucide-react";
 import { useState } from "react";
+import { GridLayout, type Layout, useContainerWidth } from "react-grid-layout";
 import { useTranslation } from "react-i18next";
 import { postApi } from "../api/client";
-import type { ArmState, CameraInfo, ControlMode } from "../api/types";
+import type { ArmState, CameraInfo, ControlMode, HostGamepadState } from "../api/types";
 import { ArmView3D } from "../components/ArmView3D";
 import { CameraView } from "../components/CameraView";
 import { GripperCard } from "../components/GripperCard";
 import { JointControlPanel } from "../components/JointControlPanel";
 import { TelemetryBar } from "../components/TelemetryBar";
+import { GamepadPanel } from "../components/teleop/GamepadPanel";
 import { KeyboardPanel } from "../components/teleop/KeyboardPanel";
 
 interface Props {
   arm: ArmState;
+  isMock: boolean;
+  dark: boolean;
   camera: CameraInfo | undefined;
+  hostGamepad: HostGamepadState | null;
   send: (payload: Record<string, unknown>) => void;
   onBack: () => void;
   onEstop: () => void;
@@ -27,9 +46,89 @@ const MODES: Array<Exclude<ControlMode, "disconnected" | "fault">> = [
   "joint",
 ];
 
-export function ArmPage({ arm, camera, send, onBack, onEstop, onNotify }: Props) {
+const LAYOUT_STORAGE_KEY = "r1_workspace_layout_v1";
+
+const DEFAULT_LAYOUT: Layout = [
+  { i: "urdf3d", x: 0, y: 0, w: 6, h: 9, minW: 4, minH: 6 },
+  { i: "camera", x: 0, y: 9, w: 6, h: 6, minW: 3, minH: 4 },
+  { i: "teleop", x: 6, y: 0, w: 6, h: 10, minW: 4, minH: 7 },
+  { i: "gripper", x: 6, y: 10, w: 6, h: 5, minW: 4, minH: 4 },
+  { i: "telemetry", x: 0, y: 15, w: 12, h: 7, minW: 5, minH: 4 },
+];
+
+function loadSavedLayout(): Layout {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return DEFAULT_LAYOUT;
+    const parsed = JSON.parse(raw) as Layout;
+    if (Array.isArray(parsed) && parsed.length === DEFAULT_LAYOUT.length) {
+      return parsed;
+    }
+  } catch {
+    // ignore malformed storage
+  }
+  return DEFAULT_LAYOUT;
+}
+
+function CardShell({
+  title,
+  icon,
+  right,
+  bodyClass = "p-3.5 overflow-auto",
+  children,
+}: {
+  title: string;
+  icon: React.ReactNode;
+  right?: React.ReactNode;
+  bodyClass?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="h-full w-full flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 shadow-sm dark:shadow-lg dark:shadow-black/20 overflow-hidden">
+      <div className="drag-handle cursor-grab active:cursor-grabbing select-none px-3.5 py-2 border-b border-slate-100 dark:border-slate-800/90 bg-slate-50/80 dark:bg-slate-900 flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+          <GripHorizontal className="w-3.5 h-3.5 text-slate-400" />
+          {icon}
+          <span>{title}</span>
+        </div>
+        {right && <div onMouseDown={(e) => e.stopPropagation()}>{right}</div>}
+      </div>
+      <div className={`flex-1 min-h-0 ${bodyClass}`}>{children}</div>
+    </div>
+  );
+}
+
+export function ArmPage({
+  arm,
+  isMock,
+  dark,
+  camera,
+  hostGamepad,
+  send,
+  onBack,
+  onEstop,
+  onNotify,
+}: Props) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
+  const [teleopSource, setTeleopSource] = useState<"keyboard" | "gamepad">("keyboard");
+  const [layout, setLayout] = useState<Layout>(() => loadSavedLayout());
+  const { width, containerRef, mounted } = useContainerWidth({ initialWidth: 1200 });
+
+  const handleLayoutChange = (next: Layout) => {
+    setLayout(next);
+    try {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const resetLayout = () => {
+    setLayout(DEFAULT_LAYOUT);
+    localStorage.removeItem(LAYOUT_STORAGE_KEY);
+    onNotify(t("arm.resetLayout"));
+  };
 
   const handleBack = async () => {
     if (arm.connected) {
@@ -102,26 +201,28 @@ export function ArmPage({ arm, camera, send, onBack, onEstop, onNotify }: Props)
       : null;
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+    <div className="max-w-[1600px] mx-auto px-4 sm:px-6 py-4 space-y-4">
       {/* Workspace Action Bar */}
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-4 flex flex-wrap items-center justify-between gap-3">
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 shadow-sm p-3.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <button
             onClick={handleBack}
             disabled={busy}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 transition"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>{t("arm.back")}</span>
           </button>
 
           <div className="flex items-center gap-2">
-            <h2 className="text-lg font-bold uppercase text-slate-100">{arm.name}</h2>
+            <h2 className="text-lg font-bold uppercase text-slate-900 dark:text-slate-100">
+              {arm.name}
+            </h2>
             <span
               className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
                 arm.side === "left"
-                  ? "bg-indigo-500/15 border-indigo-500/30 text-indigo-300"
-                  : "bg-cyan-500/15 border-cyan-500/30 text-cyan-300"
+                  ? "bg-indigo-50 dark:bg-indigo-500/15 border-indigo-200 dark:border-indigo-500/30 text-indigo-700 dark:text-indigo-300"
+                  : "bg-cyan-50 dark:bg-cyan-500/15 border-cyan-200 dark:border-cyan-500/30 text-cyan-700 dark:text-cyan-300"
               }`}
             >
               {arm.side === "left" ? t("fleet.left") : t("fleet.right")}
@@ -129,7 +230,7 @@ export function ArmPage({ arm, camera, send, onBack, onEstop, onNotify }: Props)
           </div>
         </div>
 
-        {/* Mode Pills */}
+        {/* Control Mode Pills */}
         <div className="flex flex-wrap items-center gap-1.5">
           {MODES.map((m) => {
             const active = arm.mode === m;
@@ -141,9 +242,9 @@ export function ArmPage({ arm, camera, send, onBack, onEstop, onNotify }: Props)
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition disabled:opacity-35 ${
                   active
                     ? m === "idle"
-                      ? "bg-slate-600 text-white"
-                      : "bg-sky-500 text-slate-950 shadow-[0_0_12px_rgba(56,189,248,0.4)]"
-                    : "bg-slate-800/90 text-slate-300 hover:bg-slate-700"
+                      ? "bg-slate-700 text-white"
+                      : "bg-sky-500 text-white dark:text-slate-950 shadow-sm shadow-sky-500/30"
+                    : "bg-slate-100 dark:bg-slate-800/90 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
                 }`}
               >
                 {t(`arm.modes.${m}`)}
@@ -152,32 +253,42 @@ export function ArmPage({ arm, camera, send, onBack, onEstop, onNotify }: Props)
           })}
         </div>
 
-        {/* Connect / Disconnect */}
-        <button
-          disabled={busy}
-          onClick={toggleConnect}
-          className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
-            arm.connected
-              ? "bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30"
-              : "bg-emerald-600 hover:bg-emerald-500 text-white"
-          }`}
-        >
-          {arm.connected ? <Power className="w-3.5 h-3.5" /> : <Plug className="w-3.5 h-3.5" />}
-          <span>{arm.connected ? t("arm.disconnect") : t("arm.connect")}</span>
-        </button>
+        {/* Right Controls: Reset Layout + Connect */}
+        <div className="flex items-center gap-2">
+          <button
+            onClick={resetLayout}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 transition"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">{t("arm.resetLayout")}</span>
+          </button>
+
+          <button
+            disabled={busy}
+            onClick={toggleConnect}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+              arm.connected
+                ? "bg-amber-50 dark:bg-slate-800 hover:bg-amber-100 dark:hover:bg-slate-700 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30"
+                : "bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm"
+            }`}
+          >
+            {arm.connected ? <Power className="w-3.5 h-3.5" /> : <Plug className="w-3.5 h-3.5" />}
+            <span>{arm.connected ? t("arm.disconnect") : t("arm.connect")}</span>
+          </button>
+        </div>
       </div>
 
-      {/* Mode Hint or Fault Banner */}
+      {/* Fault Banner or Active Mode Hint */}
       {arm.fault && (
-        <div className="rounded-xl border border-red-500/50 bg-red-500/10 px-4 py-3 flex items-center justify-between gap-3 text-sm text-red-200">
+        <div className="rounded-xl border border-red-300 dark:border-red-500/50 bg-red-50 dark:bg-red-500/10 px-4 py-3 flex items-center justify-between gap-3 text-sm text-red-700 dark:text-red-200">
           <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+            <AlertTriangle className="w-4 h-4 text-red-500 shrink-0" />
             <span>{arm.fault}</span>
           </div>
           {arm.connected && (
             <button
               onClick={clearFaults}
-              className="inline-flex items-center gap-1 text-xs px-3 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-400/40 text-red-100"
+              className="inline-flex items-center gap-1 text-xs px-3 py-1 rounded-lg bg-red-100 dark:bg-red-500/20 hover:bg-red-200 dark:hover:bg-red-500/30 border border-red-300 dark:border-red-400/40 text-red-800 dark:text-red-100"
             >
               <ShieldOff className="w-3.5 h-3.5" />
               {t("arm.clearFaults")}
@@ -187,34 +298,145 @@ export function ArmPage({ arm, camera, send, onBack, onEstop, onNotify }: Props)
       )}
 
       {arm.connected && hintKey && !arm.fault && (
-        <div className="text-xs text-slate-400 px-1">{t(hintKey)}</div>
+        <div className="text-xs text-slate-500 dark:text-slate-400 px-1">{t(hintKey)}</div>
       )}
 
-      {/* Main Two-Column Stage */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div className="lg:col-span-6 space-y-4">
-          <CameraView armName={arm.name} camera={camera} />
-          <ArmView3D tcp={arm.tcp} />
-        </div>
+      {/* Draggable & Resizable Card Workspace */}
+      <div ref={containerRef} className="w-full">
+        {mounted && (
+          <GridLayout
+            width={width}
+            layout={layout}
+            onLayoutChange={handleLayoutChange}
+            gridConfig={{
+              cols: 12,
+              rowHeight: 40,
+              margin: [14, 14],
+              containerPadding: [0, 0],
+            }}
+            dragConfig={{ enabled: true, handle: ".drag-handle" }}
+            resizeConfig={{ enabled: true, handles: ["se", "e", "s"] }}
+          >
+            <div key="urdf3d">
+              <CardShell
+                title={t("view.urdf3d")}
+                icon={<Box className="w-3.5 h-3.5 text-sky-500" />}
+                bodyClass="p-0 overflow-hidden"
+              >
+                <ArmView3D
+                  side={arm.side}
+                  connected={arm.connected}
+                  tcp={arm.tcp}
+                  safety={arm.safety}
+                  hasGripper={Boolean(arm.gripper?.enabled ?? true)}
+                  gripperOpening={arm.gripper?.opening ?? 1.0}
+                  dark={dark}
+                />
+              </CardShell>
+            </div>
 
-        <div className="lg:col-span-6 space-y-4">
-          <KeyboardPanel
-            arm={arm}
-            send={send}
-            onEstop={onEstop}
-            onTuning={updateTuning}
-          />
-          <GripperCard
-            gripper={arm.gripper}
-            connected={arm.connected}
-            onSetOpening={(opening) => send({ type: "gripper", arm: arm.name, opening })}
-            onStop={() => send({ type: "gripper", arm: arm.name, stop: true })}
-          />
-          {arm.mode === "joint" && <JointControlPanel arm={arm} send={send} />}
-        </div>
+            <div key="camera">
+              <CardShell
+                title={isMock ? t("view.virtualWristCam") : t("view.camera")}
+                icon={<Camera className="w-3.5 h-3.5 text-sky-500" />}
+                bodyClass="p-0 overflow-hidden"
+              >
+                <CameraView
+                  armName={arm.name}
+                  isMock={isMock}
+                  camera={camera}
+                  tcp={arm.tcp}
+                  gripperOpening={arm.gripper?.opening ?? 1.0}
+                  dark={dark}
+                />
+              </CardShell>
+            </div>
+
+            <div key="teleop">
+              <CardShell
+                title={t("teleop.title")}
+                icon={
+                  teleopSource === "keyboard" ? (
+                    <Keyboard className="w-3.5 h-3.5 text-sky-500" />
+                  ) : (
+                    <Gamepad2 className="w-3.5 h-3.5 text-sky-500" />
+                  )
+                }
+                right={
+                  <div className="inline-flex p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                    <button
+                      onClick={() => setTeleopSource("keyboard")}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold transition ${
+                        teleopSource === "keyboard"
+                          ? "bg-white dark:bg-sky-500 text-slate-900 dark:text-slate-950 shadow-sm"
+                          : "text-slate-500 dark:text-slate-400"
+                      }`}
+                    >
+                      <Keyboard className="w-3 h-3" />
+                      <span>{t("teleop.keyboard")}</span>
+                    </button>
+                    <button
+                      onClick={() => setTeleopSource("gamepad")}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold transition ${
+                        teleopSource === "gamepad"
+                          ? "bg-white dark:bg-sky-500 text-slate-900 dark:text-slate-950 shadow-sm"
+                          : "text-slate-500 dark:text-slate-400"
+                      }`}
+                    >
+                      <Gamepad2 className="w-3 h-3" />
+                      <span>{t("teleop.gamepad")}</span>
+                    </button>
+                  </div>
+                }
+              >
+                {teleopSource === "keyboard" ? (
+                  <KeyboardPanel
+                    arm={arm}
+                    send={send}
+                    onEstop={onEstop}
+                    onTuning={updateTuning}
+                  />
+                ) : (
+                  <GamepadPanel
+                    arm={arm}
+                    hostGamepad={hostGamepad}
+                    send={send}
+                    onEstop={onEstop}
+                    onTuning={updateTuning}
+                    onNotify={onNotify}
+                  />
+                )}
+              </CardShell>
+            </div>
+
+            <div key="gripper">
+              <CardShell
+                title={t("gripper.title")}
+                icon={<Hand className="w-3.5 h-3.5 text-sky-500" />}
+              >
+                <GripperCard
+                  gripper={arm.gripper}
+                  connected={arm.connected}
+                  onSetOpening={(opening) => send({ type: "gripper", arm: arm.name, opening })}
+                  onStop={() => send({ type: "gripper", arm: arm.name, stop: true })}
+                />
+              </CardShell>
+            </div>
+
+            <div key="telemetry">
+              <CardShell
+                title={t("view.telemetry")}
+                icon={<Sliders className="w-3.5 h-3.5 text-sky-500" />}
+              >
+                <div className="space-y-4">
+                  {arm.mode === "joint" && <JointControlPanel arm={arm} send={send} />}
+                  <TelemetryBar arm={arm} />
+                </div>
+              </CardShell>
+            </div>
+          </GridLayout>
+        )}
       </div>
-
-      <TelemetryBar arm={arm} />
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { Keyboard, ShieldAlert } from "lucide-react";
+import { ShieldAlert } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ArmState } from "../../api/types";
@@ -39,8 +39,8 @@ function KeyCap({ label, active }: { label: string; active: boolean }) {
     <kbd
       className={`inline-flex items-center justify-center min-w-[34px] h-8 px-2 rounded-lg text-xs font-mono font-semibold border transition ${
         active
-          ? "bg-sky-500 border-sky-400 text-slate-950 shadow-[0_0_14px_rgba(56,189,248,0.55)] scale-95"
-          : "bg-slate-800/90 border-slate-700 text-slate-200"
+          ? "bg-sky-500 border-sky-400 text-white dark:text-slate-950 shadow-[0_0_14px_rgba(56,189,248,0.55)] scale-95"
+          : "bg-white dark:bg-slate-800/90 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 shadow-xs"
       }`}
     >
       {label}
@@ -57,7 +57,6 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
 
   armRef.current = arm;
 
-  // Clear pressed keys whenever arm leaves cartesian mode so no stale key survives E-STOP
   useEffect(() => {
     if (arm.mode !== "cartesian") {
       pressedRef.current.clear();
@@ -127,15 +126,12 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
     };
   }, [onEstop, send]);
 
-  // 30 Hz keyboard loop — ONLY sends while in CARTESIAN mode and keys are active
-  // (plus a single zero-stop frame on key release; NEVER spams zero frames in IDLE/GUIDE).
   useEffect(() => {
     const id = window.setInterval(() => {
       const cur = armRef.current;
       const keys = pressedRef.current;
       if (!cur.connected) return;
 
-      // Gripper incremental step [ / ]
       if (cur.gripper?.detected && (keys.has("BracketLeft") || keys.has("BracketRight"))) {
         const delta = keys.has("BracketRight") ? 0.035 : -0.035;
         const base = cur.gripper.goal_opening ?? cur.gripper.opening;
@@ -179,30 +175,20 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
     { label: t("teleop.speedNormal"), val: 0.5 },
     { label: t("teleop.speedFast"), val: 0.85 },
   ];
-
   const yawPresets = [0, 90, 180, -90];
 
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-4">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-          <Keyboard className="w-4 h-4 text-sky-400" />
-          <span>{t("teleop.keyboard")}</span>
-        </div>
-        <span className="text-[11px] text-slate-500">{t("teleop.futureHint")}</span>
-      </div>
-
+    <div className="space-y-3.5">
       {arm.mode !== "cartesian" && (
-        <div className="flex items-center gap-2 text-xs px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200">
-          <ShieldAlert className="w-4 h-4 shrink-0" />
+        <div className="flex items-center gap-2 text-xs px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-200">
+          <ShieldAlert className="w-4 h-4 shrink-0 text-amber-500" />
           <span>{t("teleop.needCartesian")}</span>
         </div>
       )}
 
-      {/* Visual Game-Style Keycap HUD */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div className="rounded-lg bg-slate-950/70 border border-slate-800/80 p-3 space-y-2.5">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+        <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800/80 p-3 space-y-2.5">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
             {t("teleop.translation")}
           </div>
           <div className="flex flex-col items-center gap-1.5">
@@ -217,7 +203,7 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
               <KeyCap label="D" active={pressed.has("KeyD")} />
             </div>
           </div>
-          <div className="text-[11px] text-slate-400 text-center space-x-2">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 text-center space-x-1.5">
             <span>W/S {t("teleop.forwardBack")}</span>
             <span>·</span>
             <span>A/D {t("teleop.leftRight")}</span>
@@ -226,8 +212,8 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
           </div>
         </div>
 
-        <div className="rounded-lg bg-slate-950/70 border border-slate-800/80 p-3 space-y-2.5">
-          <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+        <div className="rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800/80 p-3 space-y-2.5">
+          <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
             {t("teleop.rotation")}
           </div>
           <div className="flex flex-col items-center gap-1.5">
@@ -242,7 +228,7 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
               <KeyCap label="L" active={pressed.has("KeyL")} />
             </div>
           </div>
-          <div className="text-[11px] text-slate-400 text-center space-x-2">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 text-center space-x-1.5">
             <span>I/K {t("teleop.pitch")}</span>
             <span>·</span>
             <span>J/L {t("teleop.yaw")}</span>
@@ -252,8 +238,7 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
         </div>
       </div>
 
-      {/* Modifiers strip */}
-      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400 pt-1">
+      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
         <span className="inline-flex items-center gap-1.5">
           <KeyCap label="Shift" active={pressed.has("ShiftLeft") || pressed.has("ShiftRight")} />
           {t("teleop.precision")}
@@ -269,10 +254,9 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
         </span>
       </div>
 
-      {/* Speed & Orientation & Gravity Tuning */}
-      <div className="pt-2 border-t border-slate-800 space-y-3">
+      <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs text-slate-400">{t("teleop.speed")}</span>
+          <span className="text-xs text-slate-500 dark:text-slate-400">{t("teleop.speed")}</span>
           <div className="flex gap-1.5">
             {speedPresets.map((p) => {
               const active = Math.abs(arm.speed_scale - p.val) < 0.08;
@@ -283,7 +267,7 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
                   className={`px-2.5 py-1 rounded-md text-xs font-medium transition ${
                     active
                       ? "bg-sky-600 text-white"
-                      : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                      : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
                   }`}
                 >
                   {p.label} ({Math.round(p.val * 100)}%)
@@ -294,7 +278,7 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs text-slate-400">{t("teleop.operatorYaw")}</span>
+          <span className="text-xs text-slate-500 dark:text-slate-400">{t("teleop.operatorYaw")}</span>
           <div className="flex gap-1.5">
             {yawPresets.map((deg) => (
               <button
@@ -303,7 +287,7 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
                 className={`px-2 py-1 rounded-md text-xs font-mono transition ${
                   Math.abs(arm.operator_yaw_deg - deg) < 1
                     ? "bg-sky-600 text-white"
-                    : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                    : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
                 }`}
               >
                 {deg}°
@@ -313,7 +297,7 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+          <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
             <input
               type="checkbox"
               checked={arm.gravity_comp}
@@ -322,7 +306,7 @@ export function KeyboardPanel({ arm, send, onEstop, onTuning }: Props) {
             />
             <span>{t("teleop.gravityComp")}</span>
           </label>
-          <div className="flex items-center gap-2 text-xs font-mono text-slate-400">
+          <div className="flex items-center gap-2 text-xs font-mono text-slate-500 dark:text-slate-400">
             <span>{t("teleop.gravityScale")}</span>
             <input
               type="range"

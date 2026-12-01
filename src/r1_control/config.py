@@ -68,6 +68,8 @@ class ArmConfig(BaseModel):
     max_tracking_error_rad: float = 0.6
     max_temperature_c: int = 65
     feedback_timeout_s: float = 0.5
+    joint_limit_margin_deg: float = 3.0
+    workspace_min_z_m: float = 0.02
     gravity_comp_enabled: bool = True
     gravity_comp_scale: float = 1.0
     ik: IKConfig = Field(default_factory=IKConfig)

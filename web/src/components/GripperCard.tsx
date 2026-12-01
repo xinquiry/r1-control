@@ -1,4 +1,3 @@
-import { Hand } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { GripperState } from "../api/types";
 
@@ -15,19 +14,18 @@ export function GripperCard({ gripper, connected, onSetOpening, onStop }: Props)
   const pct = Math.round((gripper?.opening ?? 0) * 100);
 
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
-          <Hand className="w-4 h-4 text-sky-400" />
-          <span>{t("gripper.title")}</span>
-        </div>
-        <span className="text-xs font-mono text-slate-400">
-          {detected ? `${pct}% · ${gripper?.tau_nm.toFixed(2)} Nm · ${gripper?.temp_c}°C` : t("gripper.notDetected")}
-        </span>
+    <div className="space-y-3">
+      <div className="flex items-center justify-between text-xs font-mono text-slate-500 dark:text-slate-400">
+        <span>{detected ? `${pct}%` : t("gripper.notDetected")}</span>
+        {detected && (
+          <span>
+            {gripper?.tau_nm.toFixed(2)} Nm · {gripper?.temp_c}°C
+          </span>
+        )}
       </div>
 
       <div className="space-y-1.5">
-        <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+        <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
           <div
             className="h-full bg-gradient-to-r from-sky-500 to-cyan-400 transition-all duration-100"
             style={{ width: `${pct}%` }}
@@ -55,21 +53,21 @@ export function GripperCard({ gripper, connected, onSetOpening, onStop }: Props)
         <button
           disabled={!connected || !detected}
           onClick={() => onSetOpening(0.5)}
-          className="py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-medium text-slate-200 transition"
+          className="py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-40 text-xs font-medium text-slate-700 dark:text-slate-200 transition"
         >
           {t("gripper.half")}
         </button>
         <button
           disabled={!connected || !detected}
           onClick={() => onSetOpening(0.0)}
-          className="py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-medium text-slate-200 transition"
+          className="py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-40 text-xs font-medium text-slate-700 dark:text-slate-200 transition"
         >
           {t("gripper.close")}
         </button>
         <button
           disabled={!connected || !detected}
           onClick={onStop}
-          className="py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-medium text-amber-300 transition"
+          className="py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-40 text-xs font-medium text-amber-700 dark:text-amber-300 transition"
         >
           {t("gripper.brake")}
         </button>

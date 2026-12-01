@@ -26,6 +26,7 @@ class FKResult:
     rotation: np.ndarray  # (3, 3) rotation matrix
     rpy: np.ndarray  # (3,) roll, pitch, yaw in radians
     link_positions: dict[str, list[float]]
+    link_poses: dict[str, list[float]]  # [x, y, z, qx, qy, qz, qw] per link
 
 
 @dataclass(slots=True)
@@ -114,6 +115,43 @@ class ArmKinematics:
         arr = np.asarray(q, dtype=float)
         return np.clip(arr, self.lower_limits + margin, self.upper_limits - margin)
 
+    def min_singular_value(self, q: Sequence[float], frame: str = "tcp") -> float:
+        """Smallest singular value of the 6x7 task Jacobian (approaches 0 near singularity)."""
+        q_arr = np.asarray(q, dtype=float)
+        pin.computeJointJacobians(self.model, self.data, q_arr)
+        pin.updateFramePlacements(self.model, self.data)
+        fid = self.model.getFrameId(frame)
+        jac = pin.getFrameJacobian(
+            self.model, self.data, fid, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED
+        )
+        svs = np.linalg.svd(jac, compute_uv=False)
+        return float(svs[-1]) if len(svs) else 0.0
+
+    def near_limits(self, q: Sequence[float], warn_deg: float = 8.0) -> list[dict]:
+        """List joints within `warn_deg` of URDF lower/upper limits."""
+        out: list[dict] = []
+        warn_rad = math.radians(warn_deg)
+        for i, val in enumerate(q):
+            d_lo = float(val) - float(self.lower_limits[i])
+            d_hi = float(self.upper_limits[i]) - float(val)
+            if d_lo <= warn_rad:
+                out.append(
+                    {
+                        "joint": f"J{i + 1}",
+                        "side": "min",
+                        "margin_deg": round(math.degrees(d_lo), 1),
+                    }
+                )
+            elif d_hi <= warn_rad:
+                out.append(
+                    {
+                        "joint": f"J{i + 1}",
+                        "side": "max",
+                        "margin_deg": round(math.degrees(d_hi), 1),
+                    }
+                )
+        return out
+
     def fk(self, q: Sequence[float], frame: str = "tcp") -> FKResult:
         q_arr = np.asarray(q, dtype=float)
         pin.forwardKinematics(self.model, self.data, q_arr)
@@ -123,11 +161,22 @@ class ArmKinematics:
         pos = np.array(oMf.translation, dtype=float)
         rot = np.array(oMf.rotation, dtype=float)
         rpy = np.array(pin.rpy.matrixToRpy(rot), dtype=float)
-        links = {
-            name: [float(v) for v in self.data.oMf[idx].translation]
-            for name, idx in self._frame_ids.items()
-        }
-        return FKResult(frame=frame, position=pos, rotation=rot, rpy=rpy, link_positions=links)
+        links = {}
+        link_poses = {}
+        for name, idx in self._frame_ids.items():
+            pose = self.data.oMf[idx]
+            pos_l = [round(float(v), 5) for v in pose.translation]
+            quat = pin.Quaternion(pose.rotation).coeffs()  # [qx, qy, qz, qw]
+            links[name] = pos_l
+            link_poses[name] = pos_l + [round(float(v), 6) for v in quat]
+        return FKResult(
+            frame=frame,
+            position=pos,
+            rotation=rot,
+            rpy=rpy,
+            link_positions=links,
+            link_poses=link_poses,
+        )
 
     def gravity_torque(self, q: Sequence[float]) -> np.ndarray:
         q_arr = np.asarray(q, dtype=float)

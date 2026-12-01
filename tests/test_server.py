@@ -24,6 +24,16 @@ def test_rest_and_websocket_flow():
         assert data["mock"] is True
         assert set(data["arms"].keys()) == {"arm1", "arm2", "arm3", "arm4"}
 
+        # STL mesh serving directly from r1-7a_sdk tarball & dex1_1_service submodule
+        r = client.get("/api/meshes/right/base_link.stl")
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "model/stl"
+        assert len(r.content) > 10000
+        r = client.get("/api/meshes/dex1/base_link.stl")
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "model/stl"
+        assert len(r.content) > 10000
+
         # Cameras endpoint + mock JPEG snapshot
         r = client.get("/api/cameras")
         assert r.status_code == 200
@@ -56,6 +66,18 @@ def test_rest_and_websocket_flow():
             ws.send_json({"type": "gripper", "arm": "arm4", "opening": 0.8})
             ws.send_json({"type": "estop"})
 
+        r = client.get("/api/gamepad")
+        assert r.status_code == 200
+        assert "connected" in r.json()
+        r = client.post("/api/gamepad/bind", json={"arm": "arm4", "require_deadman": True})
+        assert r.status_code == 200
+        assert r.json()["bound_arm"] == "arm4"
+
         r = client.post("/api/arms/arm4/disconnect")
         assert r.status_code == 200
         assert r.json()["connected"] is False
+
+        # Dynamic backend switcher returns cleanly
+        r = client.post("/api/system/backend", json={"mode": "sim"})
+        assert r.status_code == 200
+        assert r.json()["mock"] is True

@@ -39,9 +39,10 @@ export interface TcpState {
   xyz_m: [number, number, number];
   rpy_rad: [number, number, number];
   rpy_deg: [number, number, number];
-  target_xyz_m: [number, number, number];
-  target_rpy_deg: [number, number, number];
+  target_xyz_m: [number, number, number] | null;
+  target_rpy_deg: [number, number, number] | null;
   links: Record<string, [number, number, number]>;
+  link_poses?: Record<string, [number, number, number, number, number, number, number]>;
 }
 
 export interface ArmLimits {
@@ -49,6 +50,21 @@ export interface ArmLimits {
   upper_rad: number[];
   lower_deg: number[];
   upper_deg: number[];
+}
+
+export interface JointLimitWarning {
+  joint: string;
+  side: "min" | "max";
+  margin_deg: number;
+}
+
+export interface SafetyState {
+  min_singular_value: number;
+  near_singularity: boolean;
+  near_limits: JointLimitWarning[];
+  workspace_clamped: boolean;
+  floor_clamped: boolean;
+  min_z_m: number;
 }
 
 export interface ArmState {
@@ -66,6 +82,7 @@ export interface ArmState {
   gravity_scale: number;
   operator_yaw_deg: number;
   camera: string | null;
+  safety?: SafetyState;
   limits: ArmLimits;
   joints: JointTelemetry[];
   tcp: TcpState | null;
@@ -80,4 +97,24 @@ export interface CameraInfo {
   mock: boolean;
   active: boolean;
   error: string | null;
+}
+
+export interface HostGamepadState {
+  supported: boolean;
+  device: string;
+  connected: boolean;
+  id: string;
+  bound_arm: string | null;
+  require_deadman: boolean;
+  lx: number;
+  ly: number;
+  rx: number;
+  ry: number;
+  lt: number;
+  rt: number;
+  lb: boolean;
+  rb: boolean;
+  active_buttons: number[];
+  raw_axes: number[];
+  output_twist: number[];
 }

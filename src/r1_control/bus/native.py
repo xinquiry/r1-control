@@ -10,6 +10,14 @@ from ..config import ArmConfig
 from .base import BusSnapshot, MotorCommand, MotorFeedback
 
 
+def is_native_available() -> bool:
+    try:
+        from .. import _native  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def _import_native():
     try:
         from .. import _native

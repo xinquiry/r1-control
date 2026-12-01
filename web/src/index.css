@@ -1,7 +1,36 @@
 @import "tailwindcss";
+@import "react-grid-layout/css/styles.css";
+@import "react-resizable/css/styles.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   body {
     font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
+}
+
+/* Polished draggable card & resize handle styles */
+.react-grid-item.react-grid-placeholder {
+  background: rgba(14, 165, 233, 0.16) !important;
+  border: 1.5px dashed rgba(14, 165, 233, 0.65) !important;
+  border-radius: 1rem !important;
+}
+
+.react-grid-item > .react-resizable-handle {
+  width: 18px;
+  height: 18px;
+  bottom: 4px;
+  right: 4px;
+  opacity: 0.45;
+  transition: opacity 0.15s ease;
+}
+
+.react-grid-item:hover > .react-resizable-handle {
+  opacity: 0.9;
+}
+
+.dark .react-grid-item > .react-resizable-handle::after {
+  border-right-color: rgba(148, 163, 184, 0.75) !important;
+  border-bottom-color: rgba(148, 163, 184, 0.75) !important;
 }

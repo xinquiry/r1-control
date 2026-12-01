@@ -9,6 +9,7 @@ from pathlib import Path
 
 import uvicorn
 
+from .bus import is_native_available
 from .config import load_config, repo_root
 from .manager import ArmManager
 from .server import create_app
@@ -83,7 +84,12 @@ def _cmd_status(args) -> int:
 
 def _cmd_serve(args) -> int:
     cfg = load_config(args.config)
-    mgr = ArmManager(cfg, mock=args.mock)
+    start_mock = bool(args.mock or not is_native_available())
+    if not args.mock and start_mock:
+        print(
+            "Native SDK not built on this host — starting in Simulation mode (switchable in UI on Linux)."
+        )
+    mgr = ArmManager(cfg, mock=start_mock)
     app = create_app(mgr)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     return 0

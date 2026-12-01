@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ArmState, CameraInfo } from "./types";
+import type { ArmState, CameraInfo, HostGamepadState } from "./types";
 
 export async function postApi<T = unknown>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
@@ -23,7 +23,9 @@ export async function fetchCameras(): Promise<Record<string, CameraInfo>> {
 
 export function useRobotSocket() {
   const [arms, setArms] = useState<Record<string, ArmState>>({});
-  const [isMock, setIsMock] = useState<boolean>(false);
+  const [hostGamepad, setHostGamepad] = useState<HostGamepadState | null>(null);
+  const [isMock, setIsMock] = useState<boolean>(true);
+  const [nativeAvailable, setNativeAvailable] = useState<boolean>(false);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const wsRef = useRef<WebSocket | null>(null);
 
@@ -50,7 +52,11 @@ export function useRobotSocket() {
           const msg = JSON.parse(ev.data);
           if (msg.type === "state") {
             setIsMock(Boolean(msg.mock));
+            if (typeof msg.native_available === "boolean") {
+              setNativeAvailable(msg.native_available);
+            }
             setArms(msg.arms || {});
+            if (msg.host_gamepad) setHostGamepad(msg.host_gamepad as HostGamepadState);
           }
         } catch {
           // ignore malformed frames
@@ -73,5 +79,5 @@ export function useRobotSocket() {
     }
   }, []);
 
-  return { arms, isMock, wsConnected, send };
+  return { arms, hostGamepad, isMock, nativeAvailable, wsConnected, send };
 }

@@ -214,11 +214,23 @@ class CameraManager:
     """Manages optional cameras attached to configured arms."""
 
     def __init__(self, config: SystemConfig, *, mock: bool = False) -> None:
-        self.cameras: dict[str, CameraStream] = {
+        self.config = config
+        self.mock = mock
+        self.cameras: dict[str, CameraStream] = self._build(mock)
+
+    def _build(self, mock: bool) -> dict[str, CameraStream]:
+        return {
             name: CameraStream(name, arm.camera, mock=mock)
-            for name, arm in config.arms.items()
+            for name, arm in self.config.arms.items()
             if arm.camera
         }
+
+    def set_mock(self, mock: bool) -> None:
+        if bool(mock) == self.mock:
+            return
+        self.close_all()
+        self.mock = bool(mock)
+        self.cameras = self._build(self.mock)
 
     def list_info(self) -> dict[str, dict]:
         return {name: cam.info() for name, cam in self.cameras.items()}

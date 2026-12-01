@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import tarfile
 from contextlib import asynccontextmanager
+from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -15,9 +18,45 @@ from pydantic import BaseModel, Field
 from ..camera import CameraManager
 from ..config import repo_root
 from ..controller import ControlMode
+from ..gamepad import HostGamepadService
 from ..manager import ArmManager
 
 WEB_DIST_DIR = repo_root() / "web" / "dist"
+
+MESH_PREFIXES = {
+    "left": "R1_Robotic_Arm_L_V1.1-1126/R1_Robotic_Arm_L_V1.1-1126/meshes",
+    "right": "R1_Robotic_Arm_R_V1.2-1023/R1_Robotic_Arm_V1.2/R1_Robotic_Arm/meshes",
+}
+ALLOWED_MESH_LINKS = {"base_link", "Link1", "Link2", "Link3", "Link4", "Link5", "Link6", "Link7"}
+ALLOWED_DEX1_MESHES = {
+    "base_link",
+    "Link1_1",
+    "Link1_2",
+    "Link1_3",
+    "Link2_1",
+    "Link2_2",
+    "Link2_3",
+}
+
+
+@lru_cache(maxsize=16)
+def _load_dex1_stl(part: str) -> bytes | None:
+    path = repo_root() / "third_party" / "dex1_1_service" / "urdf" / "meshes" / f"{part}.STL"
+    return path.read_bytes() if path.is_file() else None
+
+
+@lru_cache(maxsize=32)
+def _load_stl_from_tar(tar_path_str: str, side: str, link: str) -> bytes | None:
+    tar_path = Path(tar_path_str)
+    if not tar_path.is_file():
+        return None
+    member = f"{MESH_PREFIXES[side]}/{link}.STL"
+    with tarfile.open(tar_path, "r:gz") as tf:
+        try:
+            f = tf.extractfile(member)
+        except KeyError:
+            return None
+        return f.read() if f is not None else None
 
 
 class ModeRequest(BaseModel):
@@ -47,6 +86,16 @@ class TuningRequest(BaseModel):
     operator_yaw_deg: float | None = Field(default=None, ge=-180.0, le=180.0)
 
 
+class GamepadBindRequest(BaseModel):
+    arm: str | None = None
+    unbind: bool = False
+    require_deadman: bool | None = None
+
+
+class BackendModeRequest(BaseModel):
+    mode: Literal["sim", "hardware"]
+
+
 def _get_arm_or_404(manager: ArmManager, name: str):
     try:
         return manager.get(name)
@@ -64,12 +113,15 @@ def _resolve_rpy_rad(req: CartesianTargetRequest) -> list[float] | None:
 
 def create_app(manager: ArmManager) -> FastAPI:
     cameras = CameraManager(manager.config, mock=manager.mock)
+    host_gamepad = HostGamepadService(manager)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        host_gamepad.start()
         try:
             yield
         finally:
+            host_gamepad.stop()
             cameras.close_all()
             manager.close_all()
 
@@ -88,6 +140,39 @@ def create_app(manager: ArmManager) -> FastAPI:
             "<h2>R1-7A Control Studio frontend not built yet.</h2>"
             "<p>Run <code>./scripts/build_web.sh</code> or <code>cd web &amp;&amp; npm install &amp;&amp; npm run build</code>.</p>",
             status_code=200,
+        )
+
+    @app.get("/api/meshes/dex1/{part}.stl")
+    async def get_dex1_mesh(part: str):
+        if part not in ALLOWED_DEX1_MESHES:
+            raise HTTPException(status_code=404, detail=f"Unknown Dex1 mesh '{part}'")
+        data = await asyncio.to_thread(_load_dex1_stl, part)
+        if not data:
+            raise HTTPException(
+                status_code=404,
+                detail="Dex1 STL mesh not found (initialize third_party/dex1_1_service submodule)",
+            )
+        return Response(
+            content=data,
+            media_type="model/stl",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/api/meshes/{side}/{link}.stl")
+    async def get_mesh(side: Literal["left", "right"], link: str):
+        if link not in ALLOWED_MESH_LINKS:
+            raise HTTPException(status_code=404, detail=f"Unknown link mesh '{link}'")
+        tar_path = manager.config.sdk_dir / "urdf" / "URDF_R1-7A.tar.gz"
+        data = await asyncio.to_thread(_load_stl_from_tar, str(tar_path), side, link)
+        if not data:
+            raise HTTPException(
+                status_code=404,
+                detail=f"STL mesh not found in {tar_path} (initialize third_party/r1-7a_sdk submodule)",
+            )
+        return Response(
+            content=data,
+            media_type="model/stl",
+            headers={"Cache-Control": "public, max-age=86400"},
         )
 
     @app.get("/api/cameras")
@@ -122,7 +207,27 @@ def create_app(manager: ArmManager) -> FastAPI:
 
     @app.get("/api/arms")
     async def list_arms():
-        return {"mock": manager.mock, "arms": manager.list_states()}
+        return {
+            "mock": manager.mock,
+            "native_available": manager.native_available,
+            "arms": manager.list_states(),
+        }
+
+    @app.post("/api/system/backend")
+    async def switch_backend(req: BackendModeRequest):
+        target_mock = req.mode == "sim"
+        try:
+            host_gamepad.configure(unbind=True)
+            arms_state = await asyncio.to_thread(manager.set_mock, target_mock)
+            cameras.set_mock(target_mock)
+            return {
+                "mock": manager.mock,
+                "native_available": manager.native_available,
+                "arms": arms_state,
+                "cameras": cameras.list_info(),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/arms/{name}/connect")
     async def connect_arm(name: str):
@@ -211,6 +316,21 @@ def create_app(manager: ArmManager) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/gamepad")
+    async def get_gamepad():
+        return host_gamepad.state_dict()
+
+    @app.post("/api/gamepad/bind")
+    async def bind_gamepad(req: GamepadBindRequest):
+        try:
+            return host_gamepad.configure(
+                arm=req.arm,
+                unbind=req.unbind,
+                require_deadman=req.require_deadman,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.post("/api/estop")
     async def estop():
         return {"arms": manager.estop_all("Web UI E-STOP")}
@@ -224,7 +344,13 @@ def create_app(manager: ArmManager) -> FastAPI:
             try:
                 while not stop_sender.is_set():
                     await ws.send_json(
-                        {"type": "state", "mock": manager.mock, "arms": manager.list_states()}
+                        {
+                            "type": "state",
+                            "mock": manager.mock,
+                            "native_available": manager.native_available,
+                            "arms": manager.list_states(),
+                            "host_gamepad": host_gamepad.state_dict(),
+                        }
                     )
                     await asyncio.sleep(0.05)  # 20 Hz UI telemetry
             except Exception:
