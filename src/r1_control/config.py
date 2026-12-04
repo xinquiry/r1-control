@@ -80,7 +80,7 @@ class ArmConfig(BaseModel):
     gravity_comp_enabled: bool = True
     gravity_comp_scale: float = 1.0
     home_q_rad: list[float] = Field(
-        default_factory=lambda: [1.5708, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0]
+        default_factory=lambda: [0.0, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0]
     )
     ik: IKConfig = Field(default_factory=IKConfig)
     operator_yaw_deg: float = 0.0

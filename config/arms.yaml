@@ -29,8 +29,8 @@ defaults:
   # Gravity compensation (optional, uses Pinocchio RNEA with URDF + Dex1 payload).
   gravity_comp_enabled: true
   gravity_comp_scale: 1.0
-  # Self-supporting folded cradle Home pose (aligned along +X; rests safely on mechanical stops).
-  home_q_rad: [1.5708, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0]
+  # Self-supporting folded cradle Home pose (J1=0, rests safely on mechanical stops).
+  home_q_rad: [0.0, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0]
   # Pinocchio + Pink QP IK parameters (ergonomic nullspace anchor during active teleop).
   ik:
     posture_ref_rad: [1.5708, 1.50, 0.0, 1.40, 0.0, 0.0, 0.0]
@@ -81,7 +81,6 @@ arms:
     port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBNVS3Y-if00-port0
     calibration: third_party/r1-7a_sdk/config/joint_calib_right.txt
     urdf: assets/urdf/r1_right.urdf
-    home_q_rad: [-1.5708, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0]
     ik:
       posture_ref_rad: [-1.5708, 1.50, 0.0, 1.40, 0.0, 0.0, 0.0]
 
@@ -92,6 +91,5 @@ arms:
     calibration: third_party/r1-7a_sdk/config/joint_calib_right.txt
     urdf: assets/urdf/r1_right.urdf
     camera: /dev/v4l/by-id/usb-JR0002_JR0002_JR0002-video-index0
-    home_q_rad: [-1.5708, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0]
     ik:
       posture_ref_rad: [-1.5708, 1.50, 0.0, 1.40, 0.0, 0.0, 0.0]
