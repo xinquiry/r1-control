@@ -52,10 +52,13 @@ def test_controller_modes_cartesian_and_gripper():
         assert ctrl.set_cartesian_velocity([0.05, 0.0, 0.0, 0.0, 0.0, 0.0]) is False
         assert ctrl.state_dict()["mode"] == "guide"
 
-        # E-stop drops to IDLE and MUST NOT be revived by stale zero/nonzero twist packets
+        # E-stop enters passive viscous braking (SETTLING) on 1st press and MUST NOT be revived by twist
         ctrl.estop("test stop")
+        assert ctrl.mode == ControlMode.SETTLING
         assert ctrl.set_cartesian_velocity([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) is False
         assert ctrl.set_cartesian_velocity([0.1, 0.0, 0.0, 0.0, 0.0, 0.0]) is False
+        # 2nd E-stop press cuts immediately to IDLE (mode=0)
+        ctrl.estop("test hard stop")
         time.sleep(0.06)
         st_stop = ctrl.state_dict()
         assert st_stop["mode"] == "idle"
@@ -85,6 +88,28 @@ def test_gripper_power_on_open_wrap_alignment():
         assert st_half["gripper"]["q_rad"] < -2.5
     finally:
         ctrl.disconnect()
+
+
+def test_gripper_power_on_closed_minus_2pi_wrap_can_open():
+    """M4010 closed at -2*pi reports q ~ -6.36 rad; must align by -2*pi (NOT -4*pi) so Open works!"""
+    cfg = load_config()
+    ctrl = ArmController(
+        cfg.get_arm("arm4"),
+        bus_factory=lambda c: MockBus(c, initial_gripper_q=-6.3631),
+    )
+    try:
+        st0 = ctrl.connect()
+        assert abs(st0["gripper"]["wrap_offset_rad"] + 2.0 * math.pi) < 1e-3
+        assert st0["gripper"]["opening"] < 0.05
+
+        # Commanding 100% open must move positively toward -1.18 rad (= 5.10 - 2*pi)
+        ctrl.set_gripper_opening(1.0)
+        time.sleep(0.6)
+        st_open = ctrl.state_dict()
+        assert st_open["gripper"]["q_rad"] > -6.0
+        assert st_open["gripper"]["opening"] > 0.15
+    finally:
+        ctrl.disconnect(graceful=False)
 
 
 def test_velocity_teleop_no_orientation_windup_and_reanchor():

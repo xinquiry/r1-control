@@ -124,9 +124,11 @@ def test_mcp_full_vlm_workflow_and_vla_recording(tmp_path):
         assert ep["has_video"] is True
         assert ep["length"] >= 5
 
-        # 8. Emergency stop & graceful disconnect
+        # 8. Emergency stop (1st press = passive viscous brake settling, 2nd press = instant idle) & disconnect
         estop_res = _call_json(mcp, "emergency_stop")
         assert estop_res["stopped"] is True
-        assert estop_res["arms"]["arm4"] == "idle"
+        assert estop_res["arms"]["arm4"] in ("settling", "idle")
+        estop_hard = _call_json(mcp, "emergency_stop")
+        assert estop_hard["arms"]["arm4"] == "idle"
         disc = _call_json(mcp, "disconnect_arm", {"arm": "arm4"})
         assert disc["connected"] is False

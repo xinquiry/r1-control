@@ -101,6 +101,7 @@ class ArmController:
         self._settle_elapsed = 0.0
         self._settle_still_elapsed = 0.0
         self._settle_start_kp_scale = 1.0
+        self._settle_passive_only = False
         self._disconnect_after_settle = False
         self._settle_done_evt = threading.Event()
         self._settle_done_evt.set()
@@ -199,11 +200,12 @@ class ArmController:
             self._gripper_wrap_offset = 0.0
             if snap.gripper is not None and snap.gripper_ready:
                 gq = float(snap.gripper.q)
-                # M4010 single-turn power-on wrap: when powered on open (> pi rad),
-                # encoder reports q - 2*pi (around -1.2 rad). Detect and align cleanly.
-                if gq < self.config.gripper.closed_rad - 0.5:
-                    turns = round((gq - self.config.gripper.open_rad) / (2.0 * math.pi))
-                    self._gripper_wrap_offset = turns * 2.0 * math.pi
+                # M4010 single-turn 2*pi power-on wrap: center on the stroke midpoint so any
+                # physical opening in [closed_rad .. open_rad] at any integer 2*pi turn maps
+                # uniquely to its true logical angle (handles both open ~ -1.2 rad and closed ~ -6.3 rad).
+                mid = 0.5 * (self.config.gripper.closed_rad + self.config.gripper.open_rad)
+                turns = round((gq - mid) / (2.0 * math.pi))
+                self._gripper_wrap_offset = turns * 2.0 * math.pi
                 self._gripper_q_cmd = gq
                 self._gripper_q_goal = gq
             self._mode = ControlMode.IDLE
@@ -270,11 +272,16 @@ class ArmController:
                 "action": q_cmd_rad + [g_goal],
             }
 
-    def _begin_settling_locked(self, *, disconnect_after: bool = False) -> bool:
-        """Transition an active FOC arm into viscous-damped gravity-fade soft-landing."""
+    def _begin_settling_locked(
+        self, *, disconnect_after: bool = False, passive_only: bool = False
+    ) -> bool:
+        """Transition an active FOC arm into viscous-damped soft-landing."""
         if self._mode == ControlMode.SETTLING:
             if disconnect_after:
                 self._disconnect_after_settle = True
+            if passive_only:
+                self._settle_passive_only = True
+                self._settle_start_kp_scale = 0.0
             return True
         if self._mode not in _ACTIVE_FOC_MODES:
             return False
@@ -285,7 +292,8 @@ class ArmController:
         self._was_translating = False
         self._was_rotating = False
         self._gripper_active = False
-        if prev_mode == ControlMode.GUIDE:
+        self._settle_passive_only = bool(passive_only)
+        if passive_only or prev_mode == ControlMode.GUIDE:
             self._settle_start_kp_scale = 0.0
         else:
             self._settle_start_kp_scale = min(
@@ -448,20 +456,39 @@ class ArmController:
             disconnect_after=settle_and_disconnect,
         )
 
-    def estop(self, reason: str = "Emergency stop requested") -> dict:
+    def estop(self, reason: str = "Emergency stop requested", *, hard: bool = False) -> dict:
+        """Stop all motion immediately.
+
+        1st press while in an active FOC mode applies pure passive viscous braking
+        (`kp=0, tau=0, kd=settle_kd`) so a lifted QDD arm lowers gently instead of
+        slamming onto the table, then cuts `mode=0` once stationary.
+        A 2nd press while settling (or `hard=True`) cuts `mode=0` instantaneously.
+        """
         with self._lock:
             self._joint_traj = None
             self._cart_vel[:] = 0.0
             self._vel_teleop_active = False
             self._was_translating = False
             self._was_rotating = False
-            self._disconnect_after_settle = False
-            self._settle_done_evt.set()
             self._gripper_active = False
+            self._gripper_grasping = False
+            self._gripper_torque_limited = False
+            self._gripper_stall_s = 0.0
             if self._bus is not None and self._bus.is_open():
-                self._mode = ControlMode.IDLE
                 self._fault_reason = reason
-                self._bus.stop_all()
+                if (
+                    not hard
+                    and self._mode in _ACTIVE_FOC_MODES
+                    and self._thread is not None
+                    and self._thread.is_alive()
+                ):
+                    self._begin_settling_locked(disconnect_after=False, passive_only=True)
+                else:
+                    self._disconnect_after_settle = False
+                    self._settle_passive_only = False
+                    self._settle_done_evt.set()
+                    self._mode = ControlMode.IDLE
+                    self._bus.stop_all()
             return self.state_dict()
 
     def clear_faults(self) -> dict:
@@ -747,12 +774,16 @@ class ArmController:
                 if mode == ControlMode.SETTLING:
                     self._settle_elapsed += dt
                     self._q_cmd = q_meas.copy()
-                    kp_ramp = max(1e-3, float(self.config.settle_kp_ramp_s))
-                    grav_fade = max(1e-3, float(self.config.settle_gravity_fade_s))
-                    kp_alpha = max(0.0, 1.0 - self._settle_elapsed / kp_ramp) * (
-                        self._settle_start_kp_scale
-                    )
-                    grav_alpha = max(0.0, 1.0 - self._settle_elapsed / grav_fade)
+                    if self._settle_passive_only:
+                        kp_alpha = 0.0
+                        grav_alpha = 0.0
+                    else:
+                        kp_ramp = max(1e-3, float(self.config.settle_kp_ramp_s))
+                        grav_fade = max(1e-3, float(self.config.settle_gravity_fade_s))
+                        kp_alpha = max(0.0, 1.0 - self._settle_elapsed / kp_ramp) * (
+                            self._settle_start_kp_scale
+                        )
+                        grav_alpha = max(0.0, 1.0 - self._settle_elapsed / grav_fade)
 
                     max_dq = max(abs(float(fb.dq)) for fb in snap.arm)
                     if grav_alpha <= 0.0 and max_dq <= float(
@@ -762,13 +793,20 @@ class ArmController:
                     else:
                         self._settle_still_elapsed = 0.0
 
-                    settled = self._settle_still_elapsed >= float(
-                        self.config.settle_hold_s
-                    ) or self._settle_elapsed >= float(self.config.settle_timeout_s)
+                    max_timeout = (
+                        min(3.5, float(self.config.settle_timeout_s))
+                        if self._settle_passive_only
+                        else float(self.config.settle_timeout_s)
+                    )
+                    settled = (
+                        self._settle_still_elapsed >= float(self.config.settle_hold_s)
+                        or self._settle_elapsed >= max_timeout
+                    )
                     if settled:
                         self._mode = ControlMode.IDLE
                         close_after_step = self._disconnect_after_settle
                         self._disconnect_after_settle = False
+                        self._settle_passive_only = False
                         self._settle_done_evt.set()
                         arm_cmds = [MotorCommand(mode=0) for _ in range(7)]
                     else:
@@ -1109,10 +1147,15 @@ class ArmController:
 
             settling_progress: float | None = None
             if self._mode == ControlMode.SETTLING:
-                total_est = max(
-                    0.5, float(self.config.settle_gravity_fade_s) + float(self.config.settle_hold_s)
-                )
-                settling_progress = round(min(1.0, self._settle_elapsed / total_est), 3)
+                if self._settle_passive_only:
+                    total_est = max(0.3, float(self.config.settle_hold_s))
+                    settling_progress = round(min(1.0, self._settle_still_elapsed / total_est), 3)
+                else:
+                    total_est = max(
+                        0.5,
+                        float(self.config.settle_gravity_fade_s) + float(self.config.settle_hold_s),
+                    )
+                    settling_progress = round(min(1.0, self._settle_elapsed / total_est), 3)
 
             return {
                 "name": self.name,
