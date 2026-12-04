@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import csv
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -14,7 +16,7 @@ import numpy as np
 import pinocchio as pin
 
 from .bus import ArmBus, BusSnapshot, MockBus, MotorCommand, NativeBus
-from .config import ArmConfig
+from .config import ArmConfig, repo_root
 from .kinematics import ArmKinematics, FKResult
 
 
@@ -126,6 +128,14 @@ class ArmController:
         self._min_sv = 1.0
         self._workspace_clamped = False
         self._floor_clamped = False
+
+        # Fault flight recorder: the last ~3 s of raw bus feedback at the control rate, written to
+        # results/fault_logs/ 0.5 s after any fault so the moments after it are captured too.
+        self._flight = deque(maxlen=max(50, int(3.0 * max(10.0, float(config.rate_hz)))))
+        self._flight_dump_at: float | None = None
+        self._flight_dump_reason = ""
+        self.fault_log_dir: Path = repo_root() / "results" / "fault_logs"
+        self.fault_log_keep = 50  # newest logs kept per arm
 
     @property
     def name(self) -> str:
@@ -718,6 +728,7 @@ class ArmController:
                 with self._lock:
                     self._mode = ControlMode.FAULT
                     self._fault_reason = f"Control loop error: {exc}"
+                    self._schedule_flight_dump_locked(self._fault_reason, time.monotonic())
                     self._joint_traj = None
                     self._cart_vel[:] = 0.0
                     self._disconnect_after_settle = False
@@ -739,6 +750,7 @@ class ArmController:
                 return False
             snap = bus.snapshot()
             self._snapshot = snap
+            self._flight_record_locked(snap, dt, now)
             q_meas = np.array([fb.q for fb in snap.arm], dtype=float)
             self._fk = self.kin.fk(q_meas)
             if snap.gripper_ready:
@@ -753,6 +765,7 @@ class ArmController:
                 if fault is not None:
                     self._mode = ControlMode.FAULT
                     self._fault_reason = fault
+                    self._schedule_flight_dump_locked(fault, now)
                     self._joint_traj = None
                     self._cart_vel[:] = 0.0
                     self._disconnect_after_settle = False
@@ -1018,6 +1031,11 @@ class ArmController:
                         self._gripper_grasping = False
                         self._gripper_torque_limited = False
                         self._gripper_stall_s = 0.0
+                        # Skip the dump in IDLE: that is just a latched code seen on reconnect.
+                        if self._gripper_fault is None and mode != ControlMode.IDLE:
+                            self._schedule_flight_dump_locked(
+                                f"Gripper hardware error 0x{gfb.error_code:x}", now
+                            )
                         self._gripper_fault = f"Gripper hardware error 0x{gfb.error_code:x}"
                     elif gfb.max_temp > gcfg.max_temperature_c:
                         self._gripper_active = False
@@ -1095,6 +1113,55 @@ class ArmController:
         # Perform serial I/O outside Python lock
         bus.step(arm_cmds, gripper_cmd)
         return close_after_step
+
+    _FLIGHT_MOTOR_FIELDS = ("q", "dq", "tau", "voltage", "error_code", "mode", "timeout", "max_temp")
+
+    def _flight_record_locked(self, snap: BusSnapshot, dt: float, now: float) -> None:
+        row: list = [round(now, 4), round(dt * 1e3, 2), self._mode.value]
+        motors = list(snap.arm) + ([snap.gripper] if snap.gripper is not None else [])
+        for fb in motors:
+            row.extend(getattr(fb, f) for f in self._FLIGHT_MOTOR_FIELDS)
+        row.extend(float(v) for v in self._q_cmd)
+        self._flight.append(row)
+        if self._flight_dump_at is not None and now >= self._flight_dump_at:
+            rows = list(self._flight)
+            reason = self._flight_dump_reason
+            n_motors = len(motors)
+            self._flight_dump_at = None
+            threading.Thread(
+                target=self._write_flight_log, args=(rows, reason, n_motors), daemon=True
+            ).start()
+
+    def _schedule_flight_dump_locked(self, reason: str, now: float) -> None:
+        if self._flight_dump_at is None:
+            self._flight_dump_at = now + 0.5
+            self._flight_dump_reason = reason
+
+    def _write_flight_log(self, rows: list, reason: str, n_motors: int) -> None:
+        try:
+            out_dir = Path(self.fault_log_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            path = out_dir / f"{self.name}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+            header = ["t", "dt_ms", "mode"]
+            for m in range(n_motors):
+                tag = f"J{m + 1}" if m < 7 else "G"
+                header.extend(f"{tag}_{f}" for f in self._FLIGHT_MOTOR_FIELDS)
+            header.extend(f"J{i + 1}_q_cmd" for i in range(7))
+            with path.open("w", newline="") as fh:
+                fh.write(f"# fault: {reason}\n")
+                fh.write(
+                    f"# arm: {self.name} | written: {time.strftime('%Y-%m-%d %H:%M:%S')} | "
+                    "units: t s (monotonic), q rad, dq rad/s, tau Nm, voltage V, max_temp degC\n"
+                )
+                writer = csv.writer(fh)
+                writer.writerow(header)
+                writer.writerows(rows)
+            old_logs = sorted(out_dir.glob(f"{self.name}_*.csv"))[: -self.fault_log_keep]
+            for stale in old_logs:
+                stale.unlink(missing_ok=True)
+            print(f"[{self.name}] fault flight log written: {path}", flush=True)
+        except Exception as exc:  # pragma: no cover - diagnostics must never break control
+            print(f"[{self.name}] failed to write fault flight log: {exc}", flush=True)
 
     def _check_hardware_health(
         self, snap: BusSnapshot, q_meas: np.ndarray, mode: ControlMode
