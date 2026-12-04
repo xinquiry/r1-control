@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 
+import cv2
 import pyarrow.parquet as pq
 from fastapi.testclient import TestClient
 
@@ -101,6 +102,19 @@ def test_lerobot_record_parquet_video_and_replay(tmp_path):
         assert scene_mp4.is_file()
         table = pq.read_table(pq_path)
         assert table.num_rows == ep["length"]
+        # Verify streaming MP4 frame count matches Parquet rows 1:1 for both cameras
+        for mp4 in (wrist_mp4, scene_mp4):
+            cap = cv2.VideoCapture(str(mp4))
+            try:
+                n_vid = 0
+                while cap.read()[0]:
+                    n_vid += 1
+            finally:
+                cap.release()
+            assert n_vid == ep["length"]
+        # Temp streaming video directory must be clean after save
+        tmp_vid_dir = rec_root / ".tmp_videos"
+        assert not tmp_vid_dir.exists() or list(tmp_vid_dir.glob("*.mp4")) == []
         assert set(table.column_names) >= {
             "episode_index",
             "frame_index",

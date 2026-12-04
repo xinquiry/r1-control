@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -84,78 +88,209 @@ def _compute_feature_stats(arr: np.ndarray) -> dict[str, Any]:
     }
 
 
+def _lower_subprocess_priority() -> None:
+    """Run background video encoding at lower CPU priority so the 50 Hz arm loop never starves."""
+    if hasattr(os, "nice"):
+        try:
+            os.nice(10)
+        except OSError:
+            pass
+
+
+def release_process_memory() -> None:
+    """Release unused Python, PyArrow, and glibc heap pages back to the OS."""
+    gc.collect()
+    try:
+        pa.default_memory_pool().release_unused()
+    except Exception:
+        pass
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+class StreamingVideoWriter:
+    """Real-time streaming MP4 encoder (H.264 via FFmpeg pipe, OpenCV fallback).
+
+    Encodes frames incrementally as they are captured so RAM usage stays O(1)
+    (~1 frame) instead of buffering gigabytes of raw BGR frames in memory.
+    """
+
+    def __init__(self, out_path: Path, fps: float) -> None:
+        self.path = Path(out_path)
+        self.fps = float(fps)
+        self.frame_count = 0
+        self.width = 0
+        self.height = 0
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._cv_writer: cv2.VideoWriter | None = None
+        self._failed = False
+        self._closed = False
+
+    def _open(self, width: int, height: int) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.width = int(width)
+        self.height = int(height)
+
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-vcodec",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-s",
+                f"{self.width}x{self.height}",
+                "-r",
+                f"{self.fps:.3f}",
+                "-i",
+                "-",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "23",
+                "-g",
+                "15",
+                "-threads",
+                "2",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(self.path),
+            ]
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    preexec_fn=_lower_subprocess_priority if sys.platform != "win32" else None,
+                )
+                return True
+            except Exception:
+                self._proc = None
+
+        for codec in ("avc1", "mp4v"):
+            writer = cv2.VideoWriter(
+                str(self.path),
+                cv2.VideoWriter_fourcc(*codec),
+                self.fps,
+                (self.width, self.height),
+            )
+            if writer.isOpened():
+                self._cv_writer = writer
+                return True
+            writer.release()
+
+        self._failed = True
+        return False
+
+    def write_frame(self, img: np.ndarray) -> bool:
+        if self._closed or self._failed:
+            return False
+        if self._proc is None and self._cv_writer is None:
+            h, w = img.shape[:2]
+            if not self._open(w, h):
+                return False
+
+        frame = img
+        if frame.shape[0] != self.height or frame.shape[1] != self.width:
+            frame = cv2.resize(frame, (self.width, self.height))
+
+        if self._proc is not None:
+            stdin = self._proc.stdin
+            if stdin is None:
+                self._failed = True
+                return False
+            try:
+                if not frame.flags["C_CONTIGUOUS"]:
+                    frame = np.ascontiguousarray(frame)
+                stdin.write(memoryview(frame))
+                self.frame_count += 1
+                return True
+            except (BrokenPipeError, OSError):
+                self._failed = True
+                return False
+
+        if self._cv_writer is not None:
+            self._cv_writer.write(frame)
+            self.frame_count += 1
+            return True
+
+        return False
+
+    def close(self, *, keep: bool = True) -> Path | None:
+        if self._closed:
+            return self.path if (keep and self.path.is_file() and self.path.stat().st_size > 0) else None
+        self._closed = True
+
+        ok = False
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            try:
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                if not keep:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                else:
+                    proc.wait(timeout=30.0)
+                    ok = proc.returncode == 0
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+        if self._cv_writer is not None:
+            try:
+                self._cv_writer.release()
+                ok = True
+            finally:
+                self._cv_writer = None
+
+        if keep and ok and not self._failed and self.frame_count > 0 and self.path.is_file():
+            if self.path.stat().st_size > 0:
+                return self.path
+
+        self.path.unlink(missing_ok=True)
+        return None
+
+
 def _encode_video_mp4(frames_bgr: list[np.ndarray], out_path: Path, fps: float) -> bool:
     """Encode BGR frames to browser-playable MP4 (H.264 via ffmpeg when available, else OpenCV)."""
     if not frames_bgr:
         return False
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    h, w = frames_bgr[0].shape[:2]
     tmp_path = out_path.with_suffix(".tmp.mp4")
-
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg:
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-vcodec",
-            "rawvideo",
-            "-pix_fmt",
-            "bgr24",
-            "-s",
-            f"{w}x{h}",
-            "-r",
-            f"{fps:.3f}",
-            "-i",
-            "-",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "23",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            str(tmp_path),
-        ]
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-            assert proc.stdin is not None
-            for img in frames_bgr:
-                if img.shape[0] != h or img.shape[1] != w:
-                    img = cv2.resize(img, (w, h))
-                proc.stdin.write(img.tobytes())
-            proc.stdin.close()
-            proc.wait(timeout=60)
-            if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
-                os.replace(tmp_path, out_path)
-                return True
-        except Exception:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-
-    # Fallback: OpenCV VideoWriter (avc1 first, then mp4v)
-    for codec in ("avc1", "mp4v"):
-        writer = cv2.VideoWriter(str(tmp_path), cv2.VideoWriter_fourcc(*codec), fps, (w, h))
-        if not writer.isOpened():
-            writer.release()
-            continue
-        try:
-            for img in frames_bgr:
-                if img.shape[0] != h or img.shape[1] != w:
-                    img = cv2.resize(img, (w, h))
-                writer.write(img)
-        finally:
-            writer.release()
-        if tmp_path.is_file() and tmp_path.stat().st_size > 0:
-            os.replace(tmp_path, out_path)
-            return True
-        tmp_path.unlink(missing_ok=True)
+    writer = StreamingVideoWriter(tmp_path, fps=fps)
+    for img in frames_bgr:
+        if not writer.write_frame(img):
+            break
+    encoded = writer.close(keep=True)
+    if encoded is not None:
+        os.replace(encoded, out_path)
+        return True
+    tmp_path.unlink(missing_ok=True)
     return False
 
 
@@ -168,7 +303,25 @@ class LeRobotDatasetStore:
         self._lock = threading.RLock()
         self._episodes: dict[int, dict] = {}
         self._tasks: dict[str, int] = {}
+        self._cleanup_stale_temp_videos()
         self._load_meta_locked()
+
+    @property
+    def tmp_video_dir(self) -> Path:
+        return self.root / ".tmp_videos"
+
+    def _cleanup_stale_temp_videos(self) -> None:
+        if not self.tmp_video_dir.is_dir():
+            return
+        for item in self.tmp_video_dir.glob("*.mp4"):
+            try:
+                item.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def allocate_temp_video_path(self, tag: str) -> Path:
+        self.tmp_video_dir.mkdir(parents=True, exist_ok=True)
+        return self.tmp_video_dir / f"{tag}_{uuid.uuid4().hex}.mp4"
 
     @property
     def meta_dir(self) -> Path:
@@ -398,8 +551,14 @@ class LeRobotDatasetStore:
         frames: list[dict],
         video_frames_bgr: list[np.ndarray] | None = None,
         scene_video_frames_bgr: list[np.ndarray] | None = None,
+        wrist_video_path: Path | None = None,
+        scene_video_path: Path | None = None,
     ) -> dict:
         if len(frames) < 2:
+            if wrist_video_path is not None:
+                wrist_video_path.unlink(missing_ok=True)
+            if scene_video_path is not None:
+                scene_video_path.unlink(missing_ok=True)
             raise ValueError("Episode must contain at least 2 frames")
 
         with self._lock:
@@ -440,7 +599,14 @@ class LeRobotDatasetStore:
 
         has_wrist_video = False
         wrist_video_rel: str | None = None
-        if video_frames_bgr:
+        if wrist_video_path is not None and wrist_video_path.is_file() and wrist_video_path.stat().st_size > 0:
+            cand = self._video_rel(ep_idx, VIDEO_KEY)
+            dest = self.root / cand
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(wrist_video_path, dest)
+            has_wrist_video = True
+            wrist_video_rel = cand
+        elif video_frames_bgr:
             cand = self._video_rel(ep_idx, VIDEO_KEY)
             if _encode_video_mp4(video_frames_bgr, self.root / cand, fps=fps):
                 has_wrist_video = True
@@ -448,7 +614,14 @@ class LeRobotDatasetStore:
 
         has_scene_video = False
         scene_video_rel: str | None = None
-        if scene_video_frames_bgr:
+        if scene_video_path is not None and scene_video_path.is_file() and scene_video_path.stat().st_size > 0:
+            cand = self._video_rel(ep_idx, SCENE_VIDEO_KEY)
+            dest = self.root / cand
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(scene_video_path, dest)
+            has_scene_video = True
+            scene_video_rel = cand
+        elif scene_video_frames_bgr:
             cand = self._video_rel(ep_idx, SCENE_VIDEO_KEY)
             if _encode_video_mp4(scene_video_frames_bgr, self.root / cand, fps=fps):
                 has_scene_video = True
@@ -488,6 +661,7 @@ class LeRobotDatasetStore:
         with self._lock:
             self._episodes[ep_idx] = meta
             self._write_meta_locked()
+        release_process_memory()
         return dict(meta)
 
     def load_trajectory(self, episode_index: int) -> LoadedTrajectory:

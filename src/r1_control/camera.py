@@ -602,8 +602,13 @@ class CameraStream:
                 self._cond.wait(timeout=rem)
             return self._frame
 
-    def get_latest_bgr(self, timeout_s: float = 0.25) -> np.ndarray | None:
-        """Return a copy of the latest BGR image without re-decoding JPEG."""
+    def get_latest_bgr(self, timeout_s: float = 0.25, *, copy: bool = True) -> np.ndarray | None:
+        """Return the latest BGR image without re-decoding JPEG.
+
+        Pass ``copy=False`` for read-only consumers (e.g. streaming encoders) to avoid
+        allocating a fresh ~900 KB buffer on every tick; the capture loop replaces
+        ``self._bgr`` with a new array each frame and never mutates it in place.
+        """
         self._ensure_started()
         deadline = time.monotonic() + timeout_s
         with self._lock:
@@ -617,7 +622,9 @@ class CameraStream:
                 if rem <= 0:
                     return None
                 self._cond.wait(timeout=rem)
-            return None if self._bgr is None else self._bgr.copy()
+            if self._bgr is None:
+                return None
+            return self._bgr.copy() if copy else self._bgr
 
     def get_depth_m(self, timeout_s: float = 2.0) -> np.ndarray | None:
         """Return a copy of the latest float32 depth map in meters."""

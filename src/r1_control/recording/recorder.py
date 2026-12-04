@@ -12,21 +12,15 @@ from ..camera import CameraManager
 from ..controller import ControlMode
 from ..manager import ArmManager
 from ..poses import PoseStore
-from .storage import LeRobotDatasetStore
-
-
-def _pad_video_to_length(frames: list[np.ndarray], target_len: int) -> list[np.ndarray]:
-    """Ensure encoded MP4 frame count matches Parquet row count for exact LeRobot alignment."""
-    if not frames or len(frames) == target_len:
-        return frames
-    if len(frames) < target_len:
-        pad = [frames[0]] * (target_len - len(frames))
-        return pad + frames
-    return frames[:target_len]
+from .storage import LeRobotDatasetStore, StreamingVideoWriter, release_process_memory
 
 
 class TrajectoryRecorder:
-    """Samples live arm state + synchronized wrist & scene RGB cameras at fixed FPS."""
+    """Samples live arm state + synchronized wrist & scene RGB cameras at fixed FPS.
+
+    Video frames are streamed directly to low-priority FFmpeg encoder pipes rather than
+    buffered in RAM, keeping process memory O(1) even across long multi-episode sessions.
+    """
 
     def __init__(
         self,
@@ -65,8 +59,8 @@ class TrajectoryRecorder:
         self._source_mode: str = ""
         self._start_t: float = 0.0
         self._frames: list[dict] = []
-        self._video_frames: list[np.ndarray] = []
-        self._scene_video_frames: list[np.ndarray] = []
+        self._wrist_writer: StreamingVideoWriter | None = None
+        self._scene_writer: StreamingVideoWriter | None = None
         self._last_error: str | None = None
         self._event_seq: int = 0
         self._last_event: str = ""
@@ -157,8 +151,20 @@ class TrajectoryRecorder:
             self._source_mode = ctrl.mode.value
             self._start_t = time.monotonic()
             self._frames = []
-            self._video_frames = []
-            self._scene_video_frames = []
+            self._wrist_writer = (
+                StreamingVideoWriter(
+                    self.store.allocate_temp_video_path(f"{arm_name}_wrist"), fps=float(self.fps)
+                )
+                if rec_wrist
+                else None
+            )
+            self._scene_writer = (
+                StreamingVideoWriter(
+                    self.store.allocate_temp_video_path(f"{arm_name}_scene"), fps=float(self.fps)
+                )
+                if rec_scene
+                else None
+            )
             self._last_error = None
             self._stop_evt.clear()
             self._thread = threading.Thread(
@@ -173,7 +179,7 @@ class TrajectoryRecorder:
             thread = self._thread
             self._thread = None
         if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+            thread.join(timeout=3.0)
 
         with self._lock:
             was_active = self._active
@@ -182,8 +188,8 @@ class TrajectoryRecorder:
             task = self._task
             source_mode = self._source_mode
             frames = list(self._frames)
-            video_frames = list(self._video_frames)
-            scene_frames = list(self._scene_video_frames)
+            wrist_writer = self._wrist_writer
+            scene_writer = self._scene_writer
             self._active = False
             self._arm_name = None
             self._record_video = False
@@ -191,12 +197,18 @@ class TrajectoryRecorder:
             self._record_scene_video = False
             self._scene_cam_name = None
             self._frames = []
-            self._video_frames = []
-            self._scene_video_frames = []
+            self._wrist_writer = None
+            self._scene_writer = None
+
+        keep_video = bool(was_active and not discard and len(frames) >= 2)
+        wrist_path = wrist_writer.close(keep=keep_video) if wrist_writer is not None else None
+        scene_path = scene_writer.close(keep=keep_video) if scene_writer is not None else None
 
         if not was_active or discard:
+            release_process_memory()
             return None
         if len(frames) < 2:
+            release_process_memory()
             raise RuntimeError("Recording too short (< 2 frames) — nothing saved")
 
         # For hand-guided (GUIDE) demonstrations, shift action[t] = state[t+1] so saved episodes
@@ -206,10 +218,6 @@ class TrajectoryRecorder:
                 frames[i]["action"] = list(frames[i + 1]["observation.state"])
             frames[-1]["action"] = list(frames[-1]["observation.state"])
 
-        n = len(frames)
-        wrist_out = _pad_video_to_length(video_frames, n) if video_frames else None
-        scene_out = _pad_video_to_length(scene_frames, n) if scene_frames else None
-
         return self.store.save_episode(
             arm=arm,
             side=side,
@@ -217,8 +225,8 @@ class TrajectoryRecorder:
             fps=float(self.fps),
             source_mode=source_mode,
             frames=frames,
-            video_frames_bgr=wrist_out,
-            scene_video_frames_bgr=scene_out,
+            wrist_video_path=wrist_path,
+            scene_video_path=scene_path,
         )
 
     def cancel_workflow(self) -> None:
@@ -374,6 +382,12 @@ class TrajectoryRecorder:
         period = 1.0 / max(1, self.fps)
         last_wrist_bgr: np.ndarray | None = None
         last_scene_bgr: np.ndarray | None = None
+        wrist_pending = 0
+        scene_pending = 0
+
+        with self._lock:
+            wrist_writer = self._wrist_writer
+            scene_writer = self._scene_writer
 
         while not self._stop_evt.is_set():
             t0 = time.monotonic()
@@ -401,20 +415,21 @@ class TrajectoryRecorder:
                 sample["timestamp"] = elapsed
 
                 wrist_bgr = None
-                if rec_wrist and arm_name in self.cameras.cameras:
-                    wrist_bgr = self.cameras.cameras[arm_name].get_latest_bgr(timeout_s=0.05)
-                    if wrist_bgr is not None:
-                        last_wrist_bgr = wrist_bgr
-                    else:
-                        wrist_bgr = last_wrist_bgr
+                if rec_wrist and wrist_writer is not None and arm_name in self.cameras.cameras:
+                    wrist_bgr = self.cameras.cameras[arm_name].get_latest_bgr(
+                        timeout_s=0.05, copy=False
+                    )
 
                 scene_bgr = None
-                if rec_scene and scene_name and scene_name in self.cameras.cameras:
-                    scene_bgr = self.cameras.cameras[scene_name].get_latest_bgr(timeout_s=0.05)
-                    if scene_bgr is not None:
-                        last_scene_bgr = scene_bgr
-                    else:
-                        scene_bgr = last_scene_bgr
+                if (
+                    rec_scene
+                    and scene_writer is not None
+                    and scene_name
+                    and scene_name in self.cameras.cameras
+                ):
+                    scene_bgr = self.cameras.cameras[scene_name].get_latest_bgr(
+                        timeout_s=0.05, copy=False
+                    )
 
                 with self._lock:
                     if not self._active:
@@ -422,10 +437,32 @@ class TrajectoryRecorder:
                     if sample["mode"] in ("guide", "cartesian", "joint"):
                         self._source_mode = sample["mode"]
                     self._frames.append(sample)
-                    if rec_wrist and wrist_bgr is not None:
-                        self._video_frames.append(wrist_bgr)
-                    if rec_scene and scene_bgr is not None:
-                        self._scene_video_frames.append(scene_bgr)
+
+                if rec_wrist and wrist_writer is not None:
+                    if wrist_bgr is not None:
+                        if wrist_pending > 0:
+                            for _ in range(wrist_pending):
+                                wrist_writer.write_frame(wrist_bgr)
+                            wrist_pending = 0
+                        wrist_writer.write_frame(wrist_bgr)
+                        last_wrist_bgr = wrist_bgr
+                    elif last_wrist_bgr is not None:
+                        wrist_writer.write_frame(last_wrist_bgr)
+                    else:
+                        wrist_pending += 1
+
+                if rec_scene and scene_writer is not None:
+                    if scene_bgr is not None:
+                        if scene_pending > 0:
+                            for _ in range(scene_pending):
+                                scene_writer.write_frame(scene_bgr)
+                            scene_pending = 0
+                        scene_writer.write_frame(scene_bgr)
+                        last_scene_bgr = scene_bgr
+                    elif last_scene_bgr is not None:
+                        scene_writer.write_frame(last_scene_bgr)
+                    else:
+                        scene_pending += 1
 
             sleep_s = period - (time.monotonic() - t0)
             if sleep_s > 0:
