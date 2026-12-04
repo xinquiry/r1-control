@@ -458,6 +458,11 @@ def _macos_camera_names() -> tuple[str, ...]:
     return names
 
 
+def _invalidate_macos_camera_cache() -> None:
+    global _MACOS_CAMERA_CACHE
+    _MACOS_CAMERA_CACHE = None
+
+
 def resolve_macos_camera(device: str | None) -> int | None:
     """Map a Linux camera spec to an OpenCV AVFoundation index on macOS (RGB only).
 
@@ -524,8 +529,13 @@ class CameraStream:
         self._frame: bytes | None = None
         self._bgr: np.ndarray | None = None
         self._frame_seq = 0
+        self._frame_t = 0.0  # monotonic time of the latest captured RGB frame
         self._last_access = 0.0
         self._last_error: str | None = None
+        # A camera that stops delivering frames (USB glitch, host sleep, re-plug) is reopened
+        # after reopen_after_s, and a frame older than stale_after_s is never served as live.
+        self.reopen_after_s = 1.5
+        self.stale_after_s = 2.0
 
         # Independent depth capture state so depth works even if RGB is busy (or vice versa)
         self._depth_lock = threading.Lock()
@@ -583,6 +593,7 @@ class CameraStream:
         with self._lock:
             rgb_active = self._thread is not None and self._thread.is_alive()
             rgb_err = self._last_error
+            frame_age = round(time.monotonic() - self._frame_t, 2) if self._frame is not None else None
         with self._depth_lock:
             dep_active = self._depth_thread is not None and self._depth_thread.is_alive()
             dep_err = self._depth_error
@@ -594,6 +605,7 @@ class CameraStream:
             "exists": True if self.mock else (resolved_rgb is not None),
             "mock": self.mock,
             "active": rgb_active,
+            "frame_age_s": frame_age,
             "error": rgb_err,
             "depth_supported": bool(self.depth_device) and (True if self.mock else (resolved_depth is not None)),
             "depth_device": resolved_depth or self.depth_device,
@@ -646,12 +658,17 @@ class CameraStream:
         if dthread is not None and dthread.is_alive():
             dthread.join(timeout=1.5)
 
+    def _has_fresh_frame_locked(self) -> bool:
+        if self._frame is None:
+            return False
+        return (time.monotonic() - self._frame_t) <= self.stale_after_s
+
     def get_frame(self, timeout_s: float = 2.0) -> bytes | None:
         self._ensure_started()
         deadline = time.monotonic() + timeout_s
         with self._lock:
             self._last_access = time.monotonic()
-            while self._frame is None and not self._stop_evt.is_set():
+            while not self._has_fresh_frame_locked() and not self._stop_evt.is_set():
                 if self._last_error is not None and (
                     self._thread is None or not self._thread.is_alive()
                 ):
@@ -659,8 +676,8 @@ class CameraStream:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return None
-                self._cond.wait(timeout=rem)
-            return self._frame
+                self._cond.wait(timeout=min(rem, 0.25))
+            return self._frame if self._has_fresh_frame_locked() else None
 
     def get_latest_bgr(self, timeout_s: float = 0.25, *, copy: bool = True) -> np.ndarray | None:
         """Return the latest BGR image without re-decoding JPEG.
@@ -673,7 +690,7 @@ class CameraStream:
         deadline = time.monotonic() + timeout_s
         with self._lock:
             self._last_access = time.monotonic()
-            while self._bgr is None and not self._stop_evt.is_set():
+            while not self._has_fresh_frame_locked() and not self._stop_evt.is_set():
                 if self._last_error is not None and (
                     self._thread is None or not self._thread.is_alive()
                 ):
@@ -681,8 +698,8 @@ class CameraStream:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return None
-                self._cond.wait(timeout=rem)
-            if self._bgr is None:
+                self._cond.wait(timeout=min(rem, 0.25))
+            if self._bgr is None or not self._has_fresh_frame_locked():
                 return None
             return self._bgr.copy() if copy else self._bgr
 
@@ -864,36 +881,47 @@ class CameraStream:
         depth[int(h * 0.58) : int(h * 0.73), int(w * 0.23) : int(w * 0.34)] = 0.68
         return depth
 
+    def _open_capture(self):
+        """Open the RGB device; returns an opened cv2.VideoCapture, or None with the error recorded."""
+        self._resolve_cache.pop(False, None)  # a re-plugged camera may come back on another node
+        resolved: str | int | None = self._resolve_node(want_depth=False)
+        backend = cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY
+        if resolved is None:
+            _invalidate_macos_camera_cache()
+            mac_idx = resolve_macos_camera(self.device)
+            if mac_idx is not None:
+                resolved, backend = mac_idx, cv2.CAP_AVFOUNDATION
+        if resolved is None:
+            with self._lock:
+                self._last_error = f"Camera device not found: {self.device}"
+                self._cond.notify_all()
+            return None
+        cap = cv2.VideoCapture(resolved, backend)
+        if not cap.isOpened():
+            cap.release()
+            with self._lock:
+                self._last_error = (
+                    f"Could not open camera {resolved} (device may be busy by another process)"
+                )
+                self._cond.notify_all()
+            return None
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        cap.set(cv2.CAP_PROP_FPS, self.fps)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        return cap
+
     def _capture_loop(self) -> None:
         period = 1.0 / max(1, self.fps)
         cap = None
         idx = 0
+        fail_since: float | None = None
         try:
             if not self.mock:
-                resolved: str | int | None = self._resolve_node(want_depth=False)
-                backend = cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY
-                if resolved is None:
-                    mac_idx = resolve_macos_camera(self.device)
-                    if mac_idx is not None:
-                        resolved, backend = mac_idx, cv2.CAP_AVFOUNDATION
-                if resolved is None:
-                    with self._lock:
-                        self._last_error = f"Camera device not found: {self.device}"
-                        self._cond.notify_all()
+                cap = self._open_capture()
+                if cap is None:
                     return
-                cap = cv2.VideoCapture(resolved, backend)
-                if not cap.isOpened():
-                    with self._lock:
-                        self._last_error = (
-                            f"Could not open camera {resolved} (device may be busy by another process)"
-                        )
-                        self._cond.notify_all()
-                    return
-                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-                cap.set(cv2.CAP_PROP_FPS, self.fps)
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
             while not self._stop_evt.is_set():
                 t0 = time.monotonic()
@@ -905,11 +933,33 @@ class CameraStream:
                     bgr, jpg = self._encode_mock_frame(idx)
                     idx += 1
                 else:
-                    assert cap is not None
-                    ok, bgr = cap.read()
+                    ok, bgr = cap.read() if cap is not None else (False, None)
                     if not ok or bgr is None:
-                        time.sleep(0.05)
+                        now = time.monotonic()
+                        fail_since = now if fail_since is None else fail_since
+                        if now - fail_since >= self.reopen_after_s:
+                            # The stream stalled (USB glitch, host sleep, re-plug). Drop the frozen
+                            # frame so nobody mistakes it for live video, then reopen the device.
+                            if cap is not None:
+                                cap.release()
+                            with self._lock:
+                                self._frame = None
+                                self._bgr = None
+                                self._cond.notify_all()
+                            cap = self._open_capture()
+                            if cap is None:
+                                fail_since = time.monotonic()
+                                time.sleep(1.0)
+                            else:
+                                fail_since = None
+                                with self._lock:
+                                    self._last_error = (
+                                        f"Camera {self.device} stopped delivering frames; reopened"
+                                    )
+                        else:
+                            time.sleep(0.05)
                         continue
+                    fail_since = None
                     ok_enc, buf = cv2.imencode(
                         ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality]
                     )
@@ -921,6 +971,7 @@ class CameraStream:
                     self._bgr = bgr
                     self._frame = jpg
                     self._frame_seq += 1
+                    self._frame_t = time.monotonic()
                     self._last_error = None
                     self._cond.notify_all()
 
