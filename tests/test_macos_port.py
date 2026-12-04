@@ -49,3 +49,17 @@ def test_macos_camera_index(monkeypatch, device, expected):
 def test_macos_camera_lookup_is_noop_off_darwin(monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     assert camera.resolve_macos_camera("JR0002") is None
+
+
+def test_camera_stream_info_reports_macos_camera_exists(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(
+        camera, "_macos_camera_names", lambda: ("JR0001", "JR0002", "Orbbec Gemini 335")
+    )
+    stream = camera.CameraStream(
+        "arm4", "/dev/v4l/by-id/usb-JR0002_JR0002_JR0002-video-index0", mock=False
+    )
+    info = stream.info()
+    assert stream.exists is True
+    assert info["exists"] is True
+    assert info["device"] == "avfoundation:1"

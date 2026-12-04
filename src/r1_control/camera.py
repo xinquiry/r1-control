@@ -589,6 +589,10 @@ class CameraStream:
 
     def info(self) -> dict[str, Any]:
         resolved_rgb = None if self.mock else self._resolve_node(want_depth=False)
+        if not self.mock and resolved_rgb is None:
+            mac_idx = resolve_macos_camera(self.device)
+            if mac_idx is not None:
+                resolved_rgb = f"avfoundation:{mac_idx}"
         resolved_depth = None if (self.mock or not self.depth_device) else self._resolve_node(want_depth=True)
         with self._lock:
             rgb_active = self._thread is not None and self._thread.is_alive()

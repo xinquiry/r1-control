@@ -99,13 +99,14 @@ bool SerialPort::configurePort(int baudrate, double timeout) {
 }
 
 void SerialPort::close() {
+    m_isOpen = false;
     stopAsyncRead();
+    std::lock_guard<std::mutex> lock(m_writeMutex);
     if (m_fd >= 0) {
         tcdrain(m_fd);
         ::close(m_fd);
         m_fd = -1;
     }
-    m_isOpen = false;
 }
 
 bool SerialPort::isOpen() const { return m_isOpen; }
@@ -115,6 +116,9 @@ void SerialPort::write(const std::vector<uint8_t>& data) {
         return;
     }
     std::lock_guard<std::mutex> lock(m_writeMutex);
+    if (!m_isOpen || m_fd < 0) {
+        return;
+    }
     size_t written = 0;
     while (written < data.size()) {
         const ssize_t n = ::write(m_fd, data.data() + written, data.size() - written);
