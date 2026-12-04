@@ -10,7 +10,7 @@ from pathlib import Path
 import uvicorn
 
 from .bus import is_native_available
-from .camera import resolve_v4l2_device
+from .camera import resolve_macos_camera, resolve_v4l2_device
 from .config import load_config, repo_root
 from .manager import ArmManager
 from .server import create_app
@@ -25,7 +25,7 @@ def _cmd_devices(args) -> int:
         urdf_ok = arm.urdf.exists()
         cam_str = ""
         if arm.camera:
-            cam_ok = Path(arm.camera).exists()
+            cam_ok = Path(arm.camera).exists() or resolve_macos_camera(arm.camera) is not None
             cam_str = f" | camera={'OK' if cam_ok else 'MISSING'}({arm.camera})"
         print(
             f"  {name:5s} [{arm.side:5s}] enabled={str(arm.enabled):5s} "
@@ -37,6 +37,8 @@ def _cmd_devices(args) -> int:
         print("Scene cameras:")
         for name, sc in cfg.scene_cameras.items():
             rgb_node = resolve_v4l2_device(sc.device, want_depth=False)
+            if rgb_node is None and (mac_idx := resolve_macos_camera(sc.device)) is not None:
+                rgb_node = f"avfoundation:{mac_idx}"
             dep_node = resolve_v4l2_device(sc.depth_device, want_depth=True) if sc.depth_device else None
             print(
                 f"  {name:8s} ({sc.label or name}) "

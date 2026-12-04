@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import glob
 import os
+import re
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -147,6 +150,32 @@ def _resolve_path(value: str | Path, root: Path) -> Path:
     return p if p.is_absolute() else (root / p).resolve()
 
 
+_FTDI_BY_ID = re.compile(r"usb-FTDI_.*_(?P<serial>[A-Za-z0-9]+)-if(?P<iface>\d+)-port\d+$")
+
+
+def resolve_serial_port(port: str) -> str:
+    """Map Linux /dev/serial/by-id FTDI paths to macOS /dev/cu.usbserial-<SERIAL>.
+
+    The config is written for the Linux host; on macOS the same adapter shows up as
+    /dev/cu.usbserial-<FTDI serial> (cu.*, never tty.*, which blocks on carrier detect).
+    Existing paths and non-FTDI names are returned unchanged.
+    """
+    if sys.platform != "darwin" or Path(port).exists():
+        return port
+    m = _FTDI_BY_ID.search(port)
+    if not m:
+        return port
+    serial = m.group("serial")
+    exact = f"/dev/cu.usbserial-{serial}"
+    if Path(exact).exists():
+        return exact
+    candidates = sorted(glob.glob(f"/dev/cu.usbserial-{serial}*"))
+    iface = int(m.group("iface"))
+    if iface < len(candidates):
+        return candidates[iface]
+    return exact
+
+
 def load_config(path: str | Path | None = None) -> SystemConfig:
     root = repo_root()
     cfg_path = Path(path or os.environ.get("R1_CONFIG", root / "config" / "arms.yaml"))
@@ -163,6 +192,7 @@ def load_config(path: str | Path | None = None) -> SystemConfig:
     for name, item in (raw.get("arms") or {}).items():
         merged = _deep_merge(defaults, item or {})
         merged["name"] = name
+        merged["port"] = resolve_serial_port(str(merged["port"]))
         merged["urdf"] = _resolve_path(merged["urdf"], root)
         merged["calibration"] = _resolve_path(merged["calibration"], root)
         arms[name] = ArmConfig.model_validate(merged)

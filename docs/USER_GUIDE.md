@@ -77,6 +77,26 @@ uv run r1 serve --mock --host 127.0.0.1 --port 8090
 
 浏览器打开 **http://127.0.0.1:8090**。
 
+### 2.3 在 Mac 上直连真机（macOS 原生，实验性）
+
+官方 `libmotor_controller` 只有 Linux 版本。macOS 上 `./scripts/build_native.sh` 会改为编译
+`cpp/macos/` 下的原生后端（协议层与官方库逐字节对拍一致，说明与已知差异见 [`cpp/macos/README.md`](../cpp/macos/README.md)）。
+
+```bash
+cd /path/to/r1-control
+./scripts/build_native.sh          # 生成 src/r1_control/_native*.so
+uv run r1 devices                  # 检查串口与相机是否识别
+caffeinate -dims uv run r1 serve --host 127.0.0.1 --port 8090
+```
+
+- **串口与相机无需改配置**：`/dev/serial/by-id/usb-FTDI_..._<序列号>-if00-port0` 会自动映射为
+  `/dev/cu.usbserial-<序列号>`；`/dev/v4l/by-id/usb-<名称>_...` 与 `auto:<名称>` 会按设备名映射到
+  对应的 macOS 摄像头（仅 RGB，深度流仍只支持 Linux）。首次使用需在「系统设置 → 隐私与安全性 →
+  摄像头」里给终端授权。
+- **务必防止休眠**：Mac 一旦休眠，控制环会冻结，电机靠自身超时保护进入阻尼，机械臂会缓慢下沉。
+  请像上面那样用 `caffeinate` 启动，并接上电源。
+- **首次上电前**仍按 [3.1](#31-首次真机上电标准操作流程) 的流程核对 3D 模型与真机姿态。
+
 ---
 
 ## 3. 安全机制与紧急处理（必读）

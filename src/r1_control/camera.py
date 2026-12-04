@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import json
 import mmap
 import os
+import re
 import select
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -420,6 +423,61 @@ def colorize_depth(
     )
     return vis
 
+_V4L_BY_ID = re.compile(r"/dev/v4l/by-id/usb-(?P<name>[^_/]+)_")
+_MACOS_CAMERA_CACHE: tuple[float, tuple[str, ...]] | None = None
+_MACOS_CAMERA_TTL_S = 10.0
+
+
+def _macos_camera_names() -> tuple[str, ...]:
+    """Video device names in OpenCV's AVFoundation index order (macOS only).
+
+    OpenCV (cap_avfoundation_mac.mm) sorts capture devices by uniqueID, so index 0 is not
+    necessarily the built-in camera and system_profiler's own order does not match. The
+    listing is cached briefly so UI polling stays cheap while hot-plugged cameras still show up.
+    """
+    global _MACOS_CAMERA_CACHE
+    if sys.platform != "darwin":
+        return ()
+    now = time.monotonic()
+    if _MACOS_CAMERA_CACHE is not None and now - _MACOS_CAMERA_CACHE[0] < _MACOS_CAMERA_TTL_S:
+        return _MACOS_CAMERA_CACHE[1]
+    try:
+        out = subprocess.run(
+            ["system_profiler", "SPCameraDataType", "-json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        ).stdout
+        items = json.loads(out).get("SPCameraDataType", [])
+        items = sorted(items, key=lambda it: str(it.get("spcamera_unique-id", "")))
+        names = tuple(str(it.get("_name", "")) for it in items)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        names = ()
+    _MACOS_CAMERA_CACHE = (now, names)
+    return names
+
+
+def resolve_macos_camera(device: str | None) -> int | None:
+    """Map a Linux camera spec to an OpenCV AVFoundation index on macOS (RGB only).
+
+    Accepts the same specs the config uses on Linux: a `/dev/v4l/by-id/usb-<NAME>_...` path,
+    a bare device name, or `auto:<pattern>`. Returns None off macOS or when nothing matches.
+    """
+    if not device or sys.platform != "darwin":
+        return None
+    names = _macos_camera_names()
+    if device.startswith("auto:"):
+        pattern = device[len("auto:") :].strip().lower()
+        tokens = [tok for tok in pattern.replace("_", " ").replace("-", " ").split() if tok]
+        for idx, name in enumerate(names):
+            if tokens and all(tok in name.lower() for tok in tokens):
+                return idx
+        return None
+    m = _V4L_BY_ID.search(device)
+    name = m.group("name") if m else device
+    return names.index(name) if name in names else None
+
 
 class CameraStream:
     """Single camera capture worker (RGB + optional 16-bit Depth) with lazy auto-start/idle-stop."""
@@ -503,7 +561,9 @@ class CameraStream:
     def exists(self) -> bool:
         if self.mock:
             return True
-        return self._resolve_node(want_depth=False) is not None
+        if self._resolve_node(want_depth=False) is not None:
+            return True
+        return resolve_macos_camera(self.device) is not None
 
     @property
     def depth_configured(self) -> bool:
@@ -810,13 +870,17 @@ class CameraStream:
         idx = 0
         try:
             if not self.mock:
-                resolved = self._resolve_node(want_depth=False)
-                if not resolved:
+                resolved: str | int | None = self._resolve_node(want_depth=False)
+                backend = cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY
+                if resolved is None:
+                    mac_idx = resolve_macos_camera(self.device)
+                    if mac_idx is not None:
+                        resolved, backend = mac_idx, cv2.CAP_AVFOUNDATION
+                if resolved is None:
                     with self._lock:
                         self._last_error = f"Camera device not found: {self.device}"
                         self._cond.notify_all()
                     return
-                backend = cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY
                 cap = cv2.VideoCapture(resolved, backend)
                 if not cap.isOpened():
                     with self._lock:
