@@ -104,7 +104,12 @@ def _cmd_serve(args) -> int:
         )
     mgr = ArmManager(cfg, mock=start_mock)
     app = create_app(mgr)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    # Without a graceful-shutdown timeout uvicorn waits forever for open MJPEG/WebSocket
+    # connections, so the lifespan shutdown (damped arm settle, serial port release) never
+    # runs while a browser tab is open, and the next server cannot take the port lock.
+    uvicorn.run(
+        app, host=args.host, port=args.port, log_level="info", timeout_graceful_shutdown=3
+    )
     return 0
 
 
