@@ -21,6 +21,7 @@ from ..controller import ControlMode
 from ..gamepad import HostGamepadService
 from ..manager import ArmManager
 from ..poses import PoseStore
+from ..recording import LeRobotDatasetStore, TrajectoryPlayer, TrajectoryRecorder
 
 WEB_DIST_DIR = repo_root() / "web" / "dist"
 
@@ -107,6 +108,28 @@ class BackendModeRequest(BaseModel):
     mode: Literal["sim", "hardware"]
 
 
+class RecordStartRequest(BaseModel):
+    arm: str
+    task: str = ""
+    record_video: bool = True
+
+
+class RecordStopRequest(BaseModel):
+    discard: bool = False
+
+
+class PlaybackStartRequest(BaseModel):
+    arm: str | None = None
+    speed: float = Field(default=1.0, ge=0.2, le=2.0)
+    loop: bool = False
+
+
+class PlaybackControlRequest(BaseModel):
+    action: Literal["pause", "resume", "stop", "options"]
+    speed: float | None = Field(default=None, ge=0.2, le=2.0)
+    loop: bool | None = None
+
+
 def _get_arm_or_404(manager: ArmManager, name: str):
     try:
         return manager.get(name)
@@ -126,6 +149,9 @@ def create_app(manager: ArmManager) -> FastAPI:
     cameras = CameraManager(manager.config, mock=manager.mock)
     host_gamepad = HostGamepadService(manager)
     poses = PoseStore(manager.config.poses_file)
+    rec_store = LeRobotDatasetStore(manager.config.recordings_dir, default_fps=30)
+    recorder = TrajectoryRecorder(manager, cameras, rec_store, fps=30)
+    player = TrajectoryPlayer(manager, rec_store)
 
     def _auto_save_last(ctrl) -> None:
         snap = ctrl.current_pose_snapshot()
@@ -144,6 +170,8 @@ def create_app(manager: ArmManager) -> FastAPI:
         try:
             yield
         finally:
+            player.stop()
+            recorder.stop(discard=True)
             host_gamepad.stop()
             cameras.close_all()
             for ctrl in manager.arms.values():
@@ -243,6 +271,8 @@ def create_app(manager: ArmManager) -> FastAPI:
     async def switch_backend(req: BackendModeRequest):
         target_mock = req.mode == "sim"
         try:
+            player.stop()
+            recorder.stop(discard=True)
             host_gamepad.configure(unbind=True)
             for ctrl in manager.arms.values():
                 if ctrl.is_connected:
@@ -269,6 +299,10 @@ def create_app(manager: ArmManager) -> FastAPI:
     @app.post("/api/arms/{name}/disconnect")
     async def disconnect_arm(name: str):
         ctrl = _get_arm_or_404(manager, name)
+        if player.state_dict()["arm"] == name:
+            player.stop()
+        if recorder.state_dict()["arm"] == name:
+            recorder.stop(discard=True)
         _auto_save_last(ctrl)
         await asyncio.to_thread(ctrl.disconnect)
         return ctrl.state_dict()
@@ -428,7 +462,81 @@ def create_app(manager: ArmManager) -> FastAPI:
 
     @app.post("/api/estop")
     async def estop():
+        player.stop()
         return {"arms": manager.estop_all("Web UI E-STOP")}
+
+    @app.get("/api/recordings")
+    async def list_recordings(arm: str | None = None):
+        return {
+            "root": str(rec_store.root),
+            "episodes": rec_store.list_episodes(arm=arm),
+            "recording": recorder.state_dict(),
+            "playback": player.state_dict(),
+        }
+
+    @app.post("/api/recordings/start")
+    async def start_recording(req: RecordStartRequest):
+        _get_arm_or_404(manager, req.arm)
+        if player.state_dict()["active"]:
+            raise HTTPException(status_code=400, detail="Stop playback before recording")
+        try:
+            return recorder.start(req.arm, task=req.task, record_video=req.record_video)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/recordings/stop")
+    async def stop_recording(req: RecordStopRequest | None = None):
+        discard = bool(req.discard) if req is not None else False
+        try:
+            episode = await asyncio.to_thread(recorder.stop, discard=discard)
+            return {"episode": episode, "recording": recorder.state_dict()}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/recordings/{episode_index}")
+    async def delete_recording(episode_index: int):
+        pb = player.state_dict()
+        if pb["active"] and pb["episode_index"] == episode_index:
+            player.stop()
+        try:
+            rec_store.delete_episode(episode_index)
+            return {"deleted": episode_index}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/recordings/{episode_index}/video")
+    async def get_recording_video(episode_index: int):
+        vid = rec_store.video_path(episode_index)
+        if vid is None:
+            raise HTTPException(status_code=404, detail="No video recorded for this episode")
+        return FileResponse(vid, media_type="video/mp4")
+
+    @app.post("/api/recordings/{episode_index}/play")
+    async def play_recording(episode_index: int, req: PlaybackStartRequest | None = None):
+        if recorder.state_dict()["recording"]:
+            raise HTTPException(status_code=400, detail="Stop recording before playback")
+        body = req or PlaybackStartRequest()
+        try:
+            return player.start(
+                episode_index,
+                arm_name=body.arm,
+                speed=body.speed,
+                loop=body.loop,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/recordings/playback/control")
+    async def control_playback(req: PlaybackControlRequest):
+        if req.action == "pause":
+            return player.pause()
+        if req.action == "resume":
+            return player.resume()
+        if req.action == "stop":
+            return player.stop()
+        return player.set_options(speed=req.speed, loop=req.loop)
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket):
@@ -445,6 +553,8 @@ def create_app(manager: ArmManager) -> FastAPI:
                             "native_available": manager.native_available,
                             "arms": manager.list_states(),
                             "host_gamepad": host_gamepad.state_dict(),
+                            "recording": recorder.state_dict(),
+                            "playback": player.state_dict(),
                         }
                     )
                     await asyncio.sleep(0.05)  # 20 Hz UI telemetry
@@ -457,6 +567,7 @@ def create_app(manager: ArmManager) -> FastAPI:
                 msg = await ws.receive_json()
                 msg_type = msg.get("type")
                 if msg_type == "estop":
+                    player.stop()
                     manager.estop_all("WebSocket E-STOP")
                     continue
 

@@ -1,0 +1,380 @@
+"""LeRobot v2.1-compatible Parquet + MP4 trajectory dataset storage."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+CHUNKS_SIZE = 1000
+VIDEO_KEY = "observation.images.wrist"
+
+PARQUET_SCHEMA = pa.schema(
+    [
+        ("episode_index", pa.int64()),
+        ("frame_index", pa.int64()),
+        ("timestamp", pa.float32()),
+        ("task_index", pa.int64()),
+        ("observation.state", pa.list_(pa.float32(), 8)),
+        ("observation.velocity", pa.list_(pa.float32(), 7)),
+        ("observation.effort", pa.list_(pa.float32(), 8)),
+        ("observation.tcp_pose", pa.list_(pa.float32(), 6)),
+        ("action", pa.list_(pa.float32(), 8)),
+    ]
+)
+
+STATE_NAMES = ["J1", "J2", "J3", "J4", "J5", "J6", "J7", "gripper"]
+VEL_NAMES = ["J1", "J2", "J3", "J4", "J5", "J6", "J7"]
+TCP_NAMES = ["x", "y", "z", "roll", "pitch", "yaw"]
+
+
+@dataclass(slots=True)
+class LoadedTrajectory:
+    episode_index: int
+    arm: str
+    side: str
+    task: str
+    fps: float
+    timestamps: np.ndarray  # (N,) float64 seconds
+    q_rad: np.ndarray  # (N, 7) float64 radians
+    gripper: np.ndarray  # (N,) float64 normalized 0..1
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _encode_video_mp4(frames_bgr: list[np.ndarray], out_path: Path, fps: float) -> bool:
+    """Encode BGR frames to browser-playable MP4 (H.264 via ffmpeg when available, else OpenCV)."""
+    if not frames_bgr:
+        return False
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    h, w = frames_bgr[0].shape[:2]
+    tmp_path = out_path.with_suffix(".tmp.mp4")
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{w}x{h}",
+            "-r",
+            f"{fps:.3f}",
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(tmp_path),
+        ]
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert proc.stdin is not None
+            for img in frames_bgr:
+                if img.shape[0] != h or img.shape[1] != w:
+                    img = cv2.resize(img, (w, h))
+                proc.stdin.write(img.tobytes())
+            proc.stdin.close()
+            proc.wait(timeout=60)
+            if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                os.replace(tmp_path, out_path)
+                return True
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    # Fallback: OpenCV VideoWriter (avc1 first, then mp4v)
+    for codec in ("avc1", "mp4v"):
+        writer = cv2.VideoWriter(str(tmp_path), cv2.VideoWriter_fourcc(*codec), fps, (w, h))
+        if not writer.isOpened():
+            writer.release()
+            continue
+        try:
+            for img in frames_bgr:
+                if img.shape[0] != h or img.shape[1] != w:
+                    img = cv2.resize(img, (w, h))
+                writer.write(img)
+        finally:
+            writer.release()
+        if tmp_path.is_file() and tmp_path.stat().st_size > 0:
+            os.replace(tmp_path, out_path)
+            return True
+        tmp_path.unlink(missing_ok=True)
+    return False
+
+
+class LeRobotDatasetStore:
+    """Thread-safe LeRobot v2.1-style Parquet + MP4 dataset store under `root_dir`."""
+
+    def __init__(self, root_dir: str | Path, *, default_fps: int = 30) -> None:
+        self.root = Path(root_dir)
+        self.default_fps = int(default_fps)
+        self._lock = threading.RLock()
+        self._episodes: dict[int, dict] = {}
+        self._tasks: dict[str, int] = {}
+        self._load_meta_locked()
+
+    @property
+    def meta_dir(self) -> Path:
+        return self.root / "meta"
+
+    def _chunk_id(self, episode_index: int) -> str:
+        return f"chunk-{episode_index // CHUNKS_SIZE:03d}"
+
+    def _data_rel(self, episode_index: int) -> str:
+        return f"data/{self._chunk_id(episode_index)}/episode_{episode_index:06d}.parquet"
+
+    def _video_rel(self, episode_index: int) -> str:
+        return f"videos/{self._chunk_id(episode_index)}/{VIDEO_KEY}/episode_{episode_index:06d}.mp4"
+
+    def _load_meta_locked(self) -> None:
+        self._episodes.clear()
+        self._tasks.clear()
+
+        tasks_path = self.meta_dir / "tasks.jsonl"
+        if tasks_path.is_file():
+            for line in tasks_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                    self._tasks[str(item["task"])] = int(item["task_index"])
+                except Exception:
+                    continue
+
+        eps_path = self.meta_dir / "episodes.jsonl"
+        if eps_path.is_file():
+            for line in eps_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ep = json.loads(line)
+                    idx = int(ep["episode_index"])
+                    self._episodes[idx] = ep
+                except Exception:
+                    continue
+
+    def _write_meta_locked(self) -> None:
+        self.meta_dir.mkdir(parents=True, exist_ok=True)
+        eps_sorted = [self._episodes[k] for k in sorted(self._episodes)]
+        tasks_sorted = sorted(self._tasks.items(), key=lambda kv: kv[1])
+
+        eps_text = "\n".join(json.dumps(ep, ensure_ascii=False) for ep in eps_sorted)
+        if eps_text:
+            eps_text += "\n"
+        _atomic_write_text(self.meta_dir / "episodes.jsonl", eps_text)
+
+        tasks_text = "\n".join(
+            json.dumps({"task_index": tid, "task": task}, ensure_ascii=False)
+            for task, tid in tasks_sorted
+        )
+        if tasks_text:
+            tasks_text += "\n"
+        _atomic_write_text(self.meta_dir / "tasks.jsonl", tasks_text)
+
+        total_frames = sum(int(ep.get("length", 0)) for ep in eps_sorted)
+        total_videos = sum(1 for ep in eps_sorted if ep.get("has_video"))
+        info = {
+            "codebase_version": "v2.1",
+            "robot_type": "unitree_r1_7a",
+            "total_episodes": len(eps_sorted),
+            "total_frames": total_frames,
+            "total_tasks": len(tasks_sorted),
+            "total_videos": total_videos,
+            "chunks_size": CHUNKS_SIZE,
+            "fps": self.default_fps,
+            "data_path": "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
+            "video_path": f"videos/chunk-{{episode_chunk:03d}}/{VIDEO_KEY}/episode_{{episode_index:06d}}.mp4",
+            "features": {
+                "observation.state": {"dtype": "float32", "shape": [8], "names": STATE_NAMES},
+                "observation.velocity": {"dtype": "float32", "shape": [7], "names": VEL_NAMES},
+                "observation.effort": {"dtype": "float32", "shape": [8], "names": STATE_NAMES},
+                "observation.tcp_pose": {"dtype": "float32", "shape": [6], "names": TCP_NAMES},
+                "action": {"dtype": "float32", "shape": [8], "names": STATE_NAMES},
+                VIDEO_KEY: {
+                    "dtype": "video",
+                    "shape": [480, 640, 3],
+                    "names": ["height", "width", "channel"],
+                },
+            },
+        }
+        _atomic_write_text(
+            self.meta_dir / "info.json", json.dumps(info, indent=2, ensure_ascii=False) + "\n"
+        )
+
+    def _get_or_create_task_index_locked(self, task: str) -> int:
+        clean = task.strip() or "teleop_demo"
+        if clean not in self._tasks:
+            next_id = max(self._tasks.values(), default=-1) + 1
+            self._tasks[clean] = next_id
+        return self._tasks[clean]
+
+    def list_episodes(self, arm: str | None = None) -> list[dict]:
+        with self._lock:
+            eps = list(self._episodes.values())
+            if arm is not None:
+                eps = [ep for ep in eps if ep.get("arm") == arm]
+            eps.sort(key=lambda ep: int(ep["episode_index"]), reverse=True)
+            return [dict(ep) for ep in eps]
+
+    def get_episode_meta(self, episode_index: int) -> dict | None:
+        with self._lock:
+            ep = self._episodes.get(int(episode_index))
+            return dict(ep) if ep is not None else None
+
+    def video_path(self, episode_index: int) -> Path | None:
+        meta = self.get_episode_meta(episode_index)
+        if not meta or not meta.get("has_video") or not meta.get("video_file"):
+            return None
+        path = self.root / str(meta["video_file"])
+        return path if path.is_file() else None
+
+    def save_episode(
+        self,
+        *,
+        arm: str,
+        side: str,
+        task: str,
+        fps: float,
+        source_mode: str,
+        frames: list[dict],
+        video_frames_bgr: list[np.ndarray] | None = None,
+    ) -> dict:
+        if len(frames) < 2:
+            raise ValueError("Episode must contain at least 2 frames")
+
+        with self._lock:
+            ep_idx = max(self._episodes.keys(), default=-1) + 1
+            clean_task = task.strip() or f"{arm}_demo_{ep_idx:03d}"
+            task_idx = self._get_or_create_task_index_locked(clean_task)
+
+        n = len(frames)
+        table = pa.table(
+            {
+                "episode_index": pa.array([ep_idx] * n, type=pa.int64()),
+                "frame_index": pa.array(list(range(n)), type=pa.int64()),
+                "timestamp": pa.array([float(f["timestamp"]) for f in frames], type=pa.float32()),
+                "task_index": pa.array([task_idx] * n, type=pa.int64()),
+                "observation.state": pa.array(
+                    [f["observation.state"] for f in frames], type=pa.list_(pa.float32(), 8)
+                ),
+                "observation.velocity": pa.array(
+                    [f["observation.velocity"] for f in frames], type=pa.list_(pa.float32(), 7)
+                ),
+                "observation.effort": pa.array(
+                    [f["observation.effort"] for f in frames], type=pa.list_(pa.float32(), 8)
+                ),
+                "observation.tcp_pose": pa.array(
+                    [f["observation.tcp_pose"] for f in frames], type=pa.list_(pa.float32(), 6)
+                ),
+                "action": pa.array([f["action"] for f in frames], type=pa.list_(pa.float32(), 8)),
+            },
+            schema=PARQUET_SCHEMA,
+        )
+
+        data_rel = self._data_rel(ep_idx)
+        data_abs = self.root / data_rel
+        data_abs.parent.mkdir(parents=True, exist_ok=True)
+        tmp_pq = data_abs.with_suffix(".parquet.tmp")
+        pq.write_table(table, tmp_pq, compression="snappy")
+        os.replace(tmp_pq, data_abs)
+
+        has_video = False
+        video_rel: str | None = None
+        if video_frames_bgr:
+            video_rel_candidate = self._video_rel(ep_idx)
+            if _encode_video_mp4(video_frames_bgr, self.root / video_rel_candidate, fps=fps):
+                has_video = True
+                video_rel = video_rel_candidate
+
+        duration_s = float(frames[-1]["timestamp"])
+        meta = {
+            "episode_index": ep_idx,
+            "arm": arm,
+            "side": side,
+            "tasks": [clean_task],
+            "task": clean_task,
+            "task_index": task_idx,
+            "length": n,
+            "fps": round(float(fps), 2),
+            "duration_s": round(duration_s, 3),
+            "source_mode": source_mode,
+            "has_video": has_video,
+            "video_key": VIDEO_KEY if has_video else None,
+            "data_file": data_rel,
+            "video_file": video_rel,
+            "created_at": time.time(),
+        }
+        with self._lock:
+            self._episodes[ep_idx] = meta
+            self._write_meta_locked()
+        return dict(meta)
+
+    def load_trajectory(self, episode_index: int) -> LoadedTrajectory:
+        meta = self.get_episode_meta(episode_index)
+        if meta is None:
+            raise KeyError(f"Episode {episode_index} not found")
+        data_abs = self.root / str(meta["data_file"])
+        if not data_abs.is_file():
+            raise FileNotFoundError(f"Parquet file missing: {data_abs}")
+
+        table = pq.read_table(data_abs, columns=["timestamp", "observation.state", "action"])
+        ts = np.asarray(table["timestamp"].to_pylist(), dtype=np.float64)
+        # Prefer recorded action targets (which track commanded trajectories cleanly);
+        # observation.state is identical for GUIDE demos shifted by 1 step.
+        states = np.asarray(table["observation.state"].to_pylist(), dtype=np.float64)
+        return LoadedTrajectory(
+            episode_index=int(meta["episode_index"]),
+            arm=str(meta["arm"]),
+            side=str(meta["side"]),
+            task=str(meta["task"]),
+            fps=float(meta.get("fps", self.default_fps)),
+            timestamps=ts,
+            q_rad=states[:, :7],
+            gripper=states[:, 7],
+        )
+
+    def delete_episode(self, episode_index: int) -> None:
+        with self._lock:
+            ep = self._episodes.pop(int(episode_index), None)
+            if ep is None:
+                raise KeyError(f"Episode {episode_index} not found")
+            data_abs = self.root / str(ep["data_file"])
+            if data_abs.is_file():
+                data_abs.unlink(missing_ok=True)
+            if ep.get("video_file"):
+                vid_abs = self.root / str(ep["video_file"])
+                if vid_abs.is_file():
+                    vid_abs.unlink(missing_ok=True)
+            self._write_meta_locked()

@@ -135,3 +135,44 @@ export interface ArmPoseBook {
   last: SavedPose | null;
   saved: SavedPose[];
 }
+
+export interface RecordingState {
+  recording: boolean;
+  arm: string | null;
+  task: string;
+  record_video: boolean;
+  fps: number;
+  frames: number;
+  duration_s: number;
+  error: string | null;
+}
+
+export interface PlaybackState {
+  active: boolean;
+  phase: "idle" | "approaching" | "playing" | "paused";
+  episode_index: number | null;
+  arm: string | null;
+  task: string;
+  speed: number;
+  loop: boolean;
+  progress: number;
+  current_s: number;
+  duration_s: number;
+  loop_count: number;
+  error: string | null;
+}
+
+export interface EpisodeMeta {
+  episode_index: number;
+  arm: string;
+  side: "left" | "right";
+  task: string;
+  length: number;
+  fps: number;
+  duration_s: number;
+  source_mode: string;
+  has_video: boolean;
+  data_file: string;
+  video_file: string | null;
+  created_at: number;
+}

@@ -227,6 +227,40 @@ class ArmController:
                 "is_active_foc": self._mode in _ACTIVE_FOC_MODES,
             }
 
+    def current_recording_sample(self) -> dict | None:
+        """Return a single lightweight observation + action sample for trajectory recording."""
+        with self._lock:
+            snap = self._snapshot
+            if snap is None or not snap.all_arm_ready:
+                return None
+            q_rad = [float(fb.q) for fb in snap.arm]
+            dq_rad_s = [float(fb.dq) for fb in snap.arm]
+            tau_nm = [float(fb.tau) for fb in snap.arm]
+            q_cmd_rad = [float(v) for v in self._q_cmd]
+            fk = self._fk or self.kin.fk(q_rad)
+            tcp_pose = [float(v) for v in fk.position] + [float(v) for v in fk.rpy]
+
+            g_open = 1.0
+            g_goal = 1.0
+            g_tau = 0.0
+            if snap.gripper is not None and snap.gripper.ready:
+                gcfg = self.config.gripper
+                span = max(1e-6, gcfg.open_rad - gcfg.closed_rad)
+                logical_q = snap.gripper.q - self._gripper_wrap_offset
+                logical_goal = self._gripper_q_goal - self._gripper_wrap_offset
+                g_open = float(np.clip((logical_q - gcfg.closed_rad) / span, 0.0, 1.0))
+                g_goal = float(np.clip((logical_goal - gcfg.closed_rad) / span, 0.0, 1.0))
+                g_tau = float(snap.gripper.tau)
+
+            return {
+                "mode": self._mode.value,
+                "observation.state": q_rad + [g_open],
+                "observation.velocity": dq_rad_s,
+                "observation.effort": tau_nm + [g_tau],
+                "observation.tcp_pose": tcp_pose,
+                "action": q_cmd_rad + [g_goal],
+            }
+
     def _begin_settling_locked(self, *, disconnect_after: bool = False) -> bool:
         """Transition an active FOC arm into viscous-damped gravity-fade soft-landing."""
         if self._mode == ControlMode.SETTLING:

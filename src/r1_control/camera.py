@@ -25,7 +25,7 @@ class CameraStream:
         mock: bool = False,
         width: int = 640,
         height: int = 480,
-        fps: int = 20,
+        fps: int = 30,
         jpeg_quality: int = 75,
         idle_timeout_s: float = 6.0,
     ) -> None:
@@ -43,6 +43,7 @@ class CameraStream:
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
         self._frame: bytes | None = None
+        self._bgr: np.ndarray | None = None
         self._frame_seq = 0
         self._last_access = 0.0
         self._last_error: str | None = None
@@ -96,6 +97,19 @@ class CameraStream:
                 self._cond.wait(timeout=rem)
             return self._frame
 
+    def get_latest_bgr(self, timeout_s: float = 0.25) -> np.ndarray | None:
+        """Return a copy of the latest BGR image without re-decoding JPEG."""
+        self._ensure_started()
+        deadline = time.monotonic() + timeout_s
+        with self._lock:
+            self._last_access = time.monotonic()
+            while self._bgr is None and not self._stop_evt.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None
+                self._cond.wait(timeout=rem)
+            return None if self._bgr is None else self._bgr.copy()
+
     def mjpeg_generator(self) -> Iterator[bytes]:
         self._ensure_started()
         last_seq = -1
@@ -118,7 +132,7 @@ class CameraStream:
                 + b"\r\n"
             )
 
-    def _encode_mock_frame(self, idx: int) -> bytes:
+    def _encode_mock_frame(self, idx: int) -> tuple[np.ndarray, bytes]:
         img = np.zeros((360, 640, 3), dtype=np.uint8)
         img[:] = (22, 18, 15)
         cv2.putText(
@@ -144,7 +158,7 @@ class CameraStream:
         cx = int(320 + 180 * np.sin(idx * 0.08))
         cv2.circle(img, (cx, 230), 28, (212, 182, 6), -1)
         ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
-        return buf.tobytes() if ok else b""
+        return img, (buf.tobytes() if ok else b"")
 
     def _capture_loop(self) -> None:
         period = 1.0 / max(1, self.fps)
@@ -175,7 +189,7 @@ class CameraStream:
                         break
 
                 if self.mock:
-                    jpg = self._encode_mock_frame(idx)
+                    bgr, jpg = self._encode_mock_frame(idx)
                     idx += 1
                 else:
                     assert cap is not None
@@ -191,6 +205,7 @@ class CameraStream:
                     jpg = buf.tobytes()
 
                 with self._lock:
+                    self._bgr = bgr
                     self._frame = jpg
                     self._frame_seq += 1
                     self._last_error = None

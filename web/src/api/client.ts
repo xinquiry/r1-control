@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ArmPoseBook, ArmState, CameraInfo, HostGamepadState } from "./types";
+import type {
+  ArmPoseBook,
+  ArmState,
+  CameraInfo,
+  EpisodeMeta,
+  HostGamepadState,
+  PlaybackState,
+  RecordingState,
+} from "./types";
 
 export async function postApi<T = unknown>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
@@ -29,6 +37,20 @@ export async function fetchPoses(armName: string): Promise<ArmPoseBook> {
   return (await res.json()) as ArmPoseBook;
 }
 
+export async function fetchRecordings(armName?: string): Promise<{
+  root: string;
+  episodes: EpisodeMeta[];
+  recording: RecordingState;
+  playback: PlaybackState;
+}> {
+  const qs = armName ? `?arm=${encodeURIComponent(armName)}` : "";
+  const res = await fetch(`/api/recordings${qs}`);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch recordings (${res.status})`);
+  }
+  return await res.json();
+}
+
 export async function fetchCameras(): Promise<Record<string, CameraInfo>> {
   const res = await fetch("/api/cameras");
   if (!res.ok) return {};
@@ -39,6 +61,8 @@ export async function fetchCameras(): Promise<Record<string, CameraInfo>> {
 export function useRobotSocket() {
   const [arms, setArms] = useState<Record<string, ArmState>>({});
   const [hostGamepad, setHostGamepad] = useState<HostGamepadState | null>(null);
+  const [recording, setRecording] = useState<RecordingState | null>(null);
+  const [playback, setPlayback] = useState<PlaybackState | null>(null);
   const [isMock, setIsMock] = useState<boolean>(true);
   const [nativeAvailable, setNativeAvailable] = useState<boolean>(false);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
@@ -72,6 +96,8 @@ export function useRobotSocket() {
             }
             setArms(msg.arms || {});
             if (msg.host_gamepad) setHostGamepad(msg.host_gamepad as HostGamepadState);
+            if (msg.recording) setRecording(msg.recording as RecordingState);
+            if (msg.playback) setPlayback(msg.playback as PlaybackState);
           }
         } catch {
           // ignore malformed frames
@@ -94,5 +120,5 @@ export function useRobotSocket() {
     }
   }, []);
 
-  return { arms, hostGamepad, isMock, nativeAvailable, wsConnected, send };
+  return { arms, hostGamepad, recording, playback, isMock, nativeAvailable, wsConnected, send };
 }

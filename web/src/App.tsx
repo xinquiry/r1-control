@@ -8,7 +8,8 @@ import { HomePage } from "./pages/HomePage";
 
 export function App() {
   const { t, i18n } = useTranslation();
-  const { arms, hostGamepad, isMock, nativeAvailable, wsConnected, send } = useRobotSocket();
+  const { arms, hostGamepad, recording, playback, isMock, nativeAvailable, wsConnected, send } =
+    useRobotSocket();
   const [selectedArm, setSelectedArm] = useState<string | null>(null);
   const [cameras, setCameras] = useState<Record<string, CameraInfo>>({});
   const [switchingBackend, setSwitchingBackend] = useState(false);
@@ -181,6 +182,8 @@ export function App() {
             dark={dark}
             camera={cameras[activeArm.name]}
             hostGamepad={hostGamepad}
+            recording={recording}
+            playback={playback}
             send={send}
             onBack={() => setSelectedArm(null)}
             onEstop={triggerEstop}

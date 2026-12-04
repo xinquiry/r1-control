@@ -79,9 +79,7 @@ class ArmConfig(BaseModel):
     workspace_min_z_m: float = -0.05
     gravity_comp_enabled: bool = True
     gravity_comp_scale: float = 1.0
-    home_q_rad: list[float] = Field(
-        default_factory=lambda: [0.0, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0]
-    )
+    home_q_rad: list[float] = Field(default_factory=lambda: [0.0, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0])
     ik: IKConfig = Field(default_factory=IKConfig)
     operator_yaw_deg: float = 0.0
     gripper: GripperConfig = Field(default_factory=GripperConfig)
@@ -102,6 +100,7 @@ class ArmConfig(BaseModel):
 class SystemConfig(BaseModel):
     sdk_dir: Path = Path("/home/xy/arm/r1-7a_upstream")
     poses_file: Path = Path("results/poses.json")
+    recordings_dir: Path = Path("results/recordings")
     arms: dict[str, ArmConfig]
 
     def get_arm(self, name: str) -> ArmConfig:
@@ -135,6 +134,7 @@ def load_config(path: str | Path | None = None) -> SystemConfig:
         root,
     )
     poses_file = _resolve_path(raw.get("poses_file", "results/poses.json"), root)
+    recordings_dir = _resolve_path(raw.get("recordings_dir", "results/recordings"), root)
 
     arms: dict[str, ArmConfig] = {}
     for name, item in (raw.get("arms") or {}).items():
@@ -144,4 +144,6 @@ def load_config(path: str | Path | None = None) -> SystemConfig:
         merged["calibration"] = _resolve_path(merged["calibration"], root)
         arms[name] = ArmConfig.model_validate(merged)
 
-    return SystemConfig(sdk_dir=sdk_dir, poses_file=poses_file, arms=arms)
+    return SystemConfig(
+        sdk_dir=sdk_dir, poses_file=poses_file, recordings_dir=recordings_dir, arms=arms
+    )
