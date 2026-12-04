@@ -137,6 +137,7 @@
     "speedSlow": "Slow",
     "speedNormal": "Normal",
     "speedFast": "Fast",
+    "baseYaw": "World Frame Extrinsic (Base Yaw)",
     "operatorYaw": "Operator View Yaw",
     "gravityComp": "Gravity Comp (Pinocchio RNEA)",
     "gravityScale": "Scale",

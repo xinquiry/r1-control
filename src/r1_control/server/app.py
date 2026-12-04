@@ -103,6 +103,7 @@ class TuningRequest(BaseModel):
     speed_scale: float | None = Field(default=None, ge=0.05, le=1.0)
     gravity_comp: bool | None = None
     gravity_scale: float | None = Field(default=None, ge=0.0, le=1.5)
+    base_yaw_deg: float | None = Field(default=None, ge=-180.0, le=180.0)
     operator_yaw_deg: float | None = Field(default=None, ge=-180.0, le=180.0)
 
 
@@ -453,6 +454,8 @@ def create_app(manager: ArmManager) -> FastAPI:
                 current_grav if req.gravity_comp is None else req.gravity_comp,
                 req.gravity_scale,
             )
+        if req.base_yaw_deg is not None:
+            ctrl.set_base_yaw(req.base_yaw_deg)
         if req.operator_yaw_deg is not None:
             ctrl.set_operator_yaw(req.operator_yaw_deg)
         return ctrl.state_dict()

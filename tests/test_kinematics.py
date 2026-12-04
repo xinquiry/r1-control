@@ -64,3 +64,28 @@ def test_singularity_and_limit_diagnostics():
     near = kin.near_limits(q_edge)
     joints = {item["joint"] for item in near}
     assert "J2" in joints and "J4" in joints
+
+
+def test_base_yaw_extrinsic_aligns_j1_zero_along_plus_x():
+    cfg = load_config()
+    arm = cfg.get_arm("arm4")
+    kin0 = ArmKinematics.from_config(arm.model_copy(update={"base_yaw_deg": 0.0}))
+    kin90 = ArmKinematics.from_config(arm.model_copy(update={"base_yaw_deg": 90.0}))
+
+    q_home = np.array(arm.home_q_rad, dtype=float)
+    fk0 = kin0.fk(q_home)
+    fk90 = kin90.fk(q_home)
+    # Rotating URDF -Y by +90 deg around +Z aligns the J1=0 cradle directly along world +X
+    assert fk0.position[1] < -0.10
+    assert fk90.position[0] > 0.10
+    assert abs(fk90.position[1]) < 0.01
+    assert abs(fk90.position[2] - fk0.position[2]) < 1e-6
+
+    # World-frame IK with base_yaw_deg=90 must still converge cleanly
+    res = kin90.solve_ik(
+        np.array([0.0, 0.9, 0.4, 1.2, 0.1, 0.0, 0.0]),
+        kin90.fk(np.array([0.0, 0.9, 0.4, 1.2, 0.1, 0.0, 0.0])).position
+        + np.array([0.03, 0.0, 0.02]),
+    )
+    assert res.converged
+    assert res.position_error_m < 1e-3

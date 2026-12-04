@@ -85,6 +85,7 @@ class ArmConfig(BaseModel):
     gravity_comp_scale: float = 1.0
     home_q_rad: list[float] = Field(default_factory=lambda: [0.0, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0])
     ik: IKConfig = Field(default_factory=IKConfig)
+    base_yaw_deg: float = 90.0
     operator_yaw_deg: float = 0.0
     gripper: GripperConfig = Field(default_factory=GripperConfig)
     payload: PayloadConfig = Field(default_factory=PayloadConfig)

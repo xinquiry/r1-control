@@ -489,6 +489,22 @@ class ArmController:
         with self._lock:
             self._operator_yaw_deg = float(yaw_deg)
 
+    def set_base_yaw(self, yaw_deg: float) -> None:
+        """Rotate logical world frame around +Z without jumping active Cartesian targets."""
+        with self._lock:
+            self.kin.set_base_yaw(yaw_deg)
+            self._default_fk = self.kin.fk(self._home_q)
+            if self._snapshot is not None and self._snapshot.all_arm_ready:
+                q_now = np.array([fb.q for fb in self._snapshot.arm], dtype=float)
+                self._fk = self.kin.fk(q_now)
+                fk_cmd = self.kin.fk(self._q_cmd)
+                self._cart_pos = fk_cmd.position.copy()
+                self._cart_rot = fk_cmd.rotation.copy()
+                self._cart_vel[:] = 0.0
+                self._vel_teleop_active = False
+                self._was_translating = False
+                self._was_rotating = False
+
     def _rotate_operator_twist(self, twist: np.ndarray) -> np.ndarray:
         if abs(self._operator_yaw_deg) < 1e-6:
             return twist
@@ -1113,6 +1129,7 @@ class ArmController:
                 "speed_scale": round(self._speed_scale, 3),
                 "gravity_comp": self._gravity_enabled,
                 "gravity_scale": round(self._gravity_scale, 3),
+                "base_yaw_deg": round(self.kin.base_yaw_deg, 1),
                 "operator_yaw_deg": round(self._operator_yaw_deg, 1),
                 "camera": self.config.camera,
                 "safety": {

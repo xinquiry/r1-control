@@ -33,12 +33,15 @@ defaults:
   home_q_rad: [0.0, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0]
   # Pinocchio + Pink QP IK parameters (ergonomic nullspace anchor during active teleop).
   ik:
-    posture_ref_rad: [1.5708, 1.50, 0.0, 1.40, 0.0, 0.0, 0.0]
+    posture_ref_rad: [0.0, 1.50, 0.0, 1.40, 0.0, 0.0, 0.0]
     position_cost: 1.0
     orientation_cost: 0.15
     posture_cost: 0.003
     damping: 0.01
-  # Optional yaw rotation (deg) aligning operator WASD forward/left with base_link frame.
+  # Logical world-frame extrinsic yaw around +Z (deg) rotating URDF base_link -> world.
+  # 90.0 rotates URDF -Y (where J1=0 rests) directly onto world +X (red axis).
+  base_yaw_deg: 90.0
+  # Optional yaw rotation (deg) aligning operator WASD forward/left with world frame.
   operator_yaw_deg: 0.0
   # Dex1-1 gripper mounted on the same RS-485 bus at motor_id=7.
   gripper:
@@ -86,8 +89,6 @@ arms:
     port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBNVS3Y-if00-port0
     calibration: third_party/r1-7a_sdk/config/joint_calib_right.txt
     urdf: assets/urdf/r1_right.urdf
-    ik:
-      posture_ref_rad: [-1.5708, 1.50, 0.0, 1.40, 0.0, 0.0, 0.0]
 
   arm4:
     side: right
@@ -96,5 +97,3 @@ arms:
     calibration: third_party/r1-7a_sdk/config/joint_calib_right.txt
     urdf: assets/urdf/r1_right.urdf
     camera: /dev/v4l/by-id/usb-JR0002_JR0002_JR0002-video-index0
-    ik:
-      posture_ref_rad: [-1.5708, 1.50, 0.0, 1.40, 0.0, 0.0, 0.0]

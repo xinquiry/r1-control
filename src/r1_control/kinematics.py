@@ -56,6 +56,7 @@ class ArmKinematics:
         posture_cost: float = 0.003,
         damping: float = 0.01,
         joint_limit_margin_deg: float = 1.0,
+        base_yaw_deg: float = 0.0,
         solver: str = "daqp",
     ) -> None:
         self.urdf_path = Path(urdf_path)
@@ -109,6 +110,18 @@ class ArmKinematics:
         self._pink_model.upperPositionLimit = self.soft_upper_limits.copy()
         self._pink_data = self._pink_model.createData()
         self._config_limit = ConfigurationLimit(self._pink_model, config_limit_gain=0.5)
+        self.base_yaw_deg = 0.0
+        self._R_wb = np.eye(3, dtype=float)
+        self._R_bw = np.eye(3, dtype=float)
+        self.set_base_yaw(base_yaw_deg)
+
+    def set_base_yaw(self, yaw_deg: float) -> None:
+        """Set logical world-frame yaw rotation around +Z (URDF base_link -> world)."""
+        self.base_yaw_deg = float(yaw_deg)
+        rad = math.radians(self.base_yaw_deg)
+        c, s = math.cos(rad), math.sin(rad)
+        self._R_wb = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+        self._R_bw = self._R_wb.T
 
     @classmethod
     def from_config(cls, cfg: ArmConfig) -> ArmKinematics:
@@ -124,6 +137,7 @@ class ArmKinematics:
             posture_cost=cfg.ik.posture_cost,
             damping=cfg.ik.damping,
             joint_limit_margin_deg=cfg.joint_limit_margin_deg,
+            base_yaw_deg=cfg.base_yaw_deg,
         )
 
     def clamp_q(self, q: Sequence[float], margin: float = 0.0) -> np.ndarray:
@@ -173,15 +187,18 @@ class ArmKinematics:
         pin.updateFramePlacements(self.model, self.data)
         fid = self.model.getFrameId(frame)
         oMf = self.data.oMf[fid]
-        pos = np.array(oMf.translation, dtype=float)
-        rot = np.array(oMf.rotation, dtype=float)
+        r_wb = self._R_wb
+        pos = r_wb @ np.array(oMf.translation, dtype=float)
+        rot = r_wb @ np.array(oMf.rotation, dtype=float)
         rpy = np.array(pin.rpy.matrixToRpy(rot), dtype=float)
         links = {}
         link_poses = {}
         for name, idx in self._frame_ids.items():
             pose = self.data.oMf[idx]
-            pos_l = [round(float(v), 5) for v in pose.translation]
-            quat = pin.Quaternion(pose.rotation).coeffs()  # [qx, qy, qz, qw]
+            w_pos = r_wb @ np.array(pose.translation, dtype=float)
+            w_rot = r_wb @ np.array(pose.rotation, dtype=float)
+            pos_l = [round(float(v), 5) for v in w_pos]
+            quat = pin.Quaternion(w_rot).coeffs()  # [qx, qy, qz, qw]
             links[name] = pos_l
             link_poses[name] = pos_l + [round(float(v), 6) for v in quat]
         return FKResult(
@@ -243,9 +260,10 @@ class ArmKinematics:
             orientation_cost=ori_c,
             lm_damping=damp,
         )
-        frame_task.set_target(
-            pin.SE3(np.asarray(target_rot, dtype=float), np.asarray(target_pos, dtype=float))
-        )
+        # Convert world-frame target into URDF base_link frame for Pink QP
+        urdf_pos = self._R_bw @ np.asarray(target_pos, dtype=float)
+        urdf_rot = self._R_bw @ np.asarray(target_rot, dtype=float)
+        frame_task.set_target(pin.SE3(urdf_rot, urdf_pos))
 
         # Anchor the redundant 7th DoF (elbow swivel) to a fixed natural posture rather than
         # drifting with q_seed, keeping motions smooth and human-like.

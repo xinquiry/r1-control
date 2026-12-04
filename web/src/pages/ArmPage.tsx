@@ -217,6 +217,7 @@ export function ArmPage({
     speed_scale?: number;
     gravity_comp?: boolean;
     gravity_scale?: number;
+    base_yaw_deg?: number;
     operator_yaw_deg?: number;
   }) => {
     try {

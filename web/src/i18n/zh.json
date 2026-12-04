@@ -137,6 +137,7 @@
     "speedSlow": "慢速",
     "speedNormal": "标准",
     "speedFast": "快速",
+    "baseYaw": "世界坐标系外参 (Base Yaw)",
     "operatorYaw": "操作视角朝向",
     "gravityComp": "重力补偿 (Pinocchio RNEA)",
     "gravityScale": "补偿系数",

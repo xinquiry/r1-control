@@ -221,6 +221,7 @@ class HostGamepadService:
         self._btn_map: dict[str, int | None] = resolve_button_indices([])
         self._output_twist = [0.0] * 6
         self._was_moving = False
+        self._was_triggering = False
 
     def start(self) -> None:
         if not sys.platform.startswith("linux"):
@@ -442,15 +443,29 @@ class HostGamepadService:
         if not ctrl.is_connected:
             return
 
-        # Analog triggers LT / RT control gripper opening incrementally
+        # Analog triggers LT / RT control gripper opening smoothly at ~0.42 stroke/s
+        # (matched to Dex1's physical 0.50 stroke/s speed and keyboard `[]` keys) with
+        # immediate stop on release when not grasping an object.
         if lt > 0.15 or rt > 0.15:
-            delta = (lt - rt) * 0.04
-            if abs(delta) > 0.004:
+            delta = (lt - rt) * 0.015
+            if abs(delta) > 0.002:
                 st = ctrl.state_dict()
                 g = st.get("gripper")
                 if g and g.get("detected"):
-                    base = g.get("goal_opening", g.get("opening", 0.5))
+                    cur_open = float(g.get("opening", 0.5))
+                    cur_goal = float(g.get("goal_opening", cur_open))
+                    # Keep goal leashed within +/-0.06 of live opening so releasing stops on a dime.
+                    base = max(cur_open - 0.06, min(cur_open + 0.06, cur_goal))
                     ctrl.set_gripper_opening(max(0.0, min(1.0, base + delta)))
+                    with self._lock:
+                        self._was_triggering = True
+        elif self._was_triggering:
+            st = ctrl.state_dict()
+            g = st.get("gripper")
+            if g and g.get("detected") and not g.get("grasping"):
+                ctrl.set_gripper_opening(float(g.get("opening", 0.5)))
+            with self._lock:
+                self._was_triggering = False
 
         if ctrl.mode == ControlMode.CARTESIAN:
             moving = any(abs(v) > 1e-4 for v in twist)

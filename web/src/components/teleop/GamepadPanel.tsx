@@ -13,6 +13,7 @@ interface Props {
     speed_scale?: number;
     gravity_comp?: boolean;
     gravity_scale?: number;
+    base_yaw_deg?: number;
     operator_yaw_deg?: number;
   }) => void;
   onNotify: (msg: string) => void;
@@ -94,6 +95,7 @@ export function GamepadPanel({ arm, hostGamepad, send, onEstop, onTuning, onNoti
   const hostConnectedRef = useRef(Boolean(hostGamepad?.connected));
   const deadmanRef = useRef(requireDeadman);
   const wasMovingRef = useRef(false);
+  const wasTriggeringRef = useRef(false);
   const prevBtnRef = useRef<Record<number, boolean>>({});
 
   armRef.current = arm;
@@ -197,12 +199,20 @@ export function GamepadPanel({ arm, hostGamepad, send, onEstop, onTuning, onNoti
         lastSendMs = nowMs;
 
         if (cur.connected && cur.gripper?.detected && (lt > 0.15 || rt > 0.15)) {
-          const delta = (lt - rt) * 0.04;
-          if (Math.abs(delta) > 0.004) {
-            const base = cur.gripper.goal_opening ?? cur.gripper.opening;
+          const delta = (lt - rt) * 0.015;
+          if (Math.abs(delta) > 0.002) {
+            const curOpen = cur.gripper.opening;
+            const curGoal = cur.gripper.goal_opening ?? curOpen;
+            const base = Math.max(curOpen - 0.06, Math.min(curOpen + 0.06, curGoal));
             const next = Math.max(0, Math.min(1, base + delta));
             send({ type: "gripper", arm: cur.name, opening: next });
+            wasTriggeringRef.current = true;
           }
+        } else if (wasTriggeringRef.current) {
+          if (cur.connected && cur.gripper?.detected && !cur.gripper.grasping) {
+            send({ type: "gripper", arm: cur.name, opening: cur.gripper.opening });
+          }
+          wasTriggeringRef.current = false;
         }
 
         if (cur.connected && cur.mode === "cartesian") {
@@ -453,6 +463,25 @@ export function GamepadPanel({ arm, hostGamepad, send, onEstop, onTuning, onNoti
                 </button>
               );
             })}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-slate-500 dark:text-slate-400">{t("teleop.baseYaw")}</span>
+          <div className="flex gap-1.5">
+            {yawPresets.map((deg) => (
+              <button
+                key={deg}
+                onClick={() => onTuning({ base_yaw_deg: deg })}
+                className={`px-2 py-1 rounded-md text-xs font-mono transition ${
+                  Math.abs((arm.base_yaw_deg ?? 90) - deg) < 1
+                    ? "bg-sky-600 text-white"
+                    : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
+                }`}
+              >
+                {deg}°
+              </button>
+            ))}
           </div>
         </div>
 
