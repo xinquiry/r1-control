@@ -151,8 +151,11 @@ export interface ArmPoseBook {
 
 export interface RecordingState {
   recording: boolean;
+  preparing?: boolean;
+  saving?: boolean;
   arm: string | null;
   task: string;
+  default_task?: string;
   record_video: boolean;
   record_wrist_video?: boolean;
   record_scene_video?: boolean;
@@ -160,6 +163,9 @@ export interface RecordingState {
   frames: number;
   duration_s: number;
   error: string | null;
+  event_seq?: number;
+  last_event?: string;
+  last_saved_episode?: EpisodeMeta | null;
 }
 
 export interface PlaybackState {

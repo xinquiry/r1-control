@@ -46,8 +46,10 @@ ABS_BRAKE = 0x0A
 BTN_A = 0x130  # BTN_SOUTH
 BTN_B = 0x131  # BTN_EAST
 BTN_X = 0x133  # BTN_NORTH
+BTN_Y = 0x134  # BTN_WEST
 BTN_TL = 0x136  # LB
 BTN_TR = 0x137  # RB
+BTN_SELECT = 0x13A  # Back / Select
 BTN_START = 0x13B  # Start
 
 IGNORED_NAME_TOKENS = (
@@ -150,18 +152,20 @@ def resolve_axis_indices(axmap: list[int]) -> dict[str, int | None]:
 
 
 def resolve_button_indices(btnmap: list[int]) -> dict[str, int | None]:
-    """Map semantic gamepad buttons (a, b, x, lb, rb, start) from kernel BTN_* map."""
+    """Map semantic gamepad buttons (a, b, x, y, lb, rb, select, start) from kernel BTN_* map."""
     if not btnmap:
         # Classic Linux xpad fallback
-        return {"a": 0, "b": 1, "x": 2, "lb": 4, "rb": 5, "start": 7}
+        return {"a": 0, "b": 1, "x": 2, "y": 3, "lb": 4, "rb": 5, "select": 6, "start": 7}
 
     code_to_idx = {code: idx for idx, code in enumerate(btnmap)}
     return {
         "a": code_to_idx.get(BTN_A, 0),
         "b": code_to_idx.get(BTN_B, 1),
         "x": code_to_idx.get(BTN_X, 2),
+        "y": code_to_idx.get(BTN_Y, 3),
         "lb": code_to_idx.get(BTN_TL, 4),
         "rb": code_to_idx.get(BTN_TR, 5),
+        "select": code_to_idx.get(BTN_SELECT, 6),
         "start": code_to_idx.get(BTN_START, 7),
     }
 
@@ -203,8 +207,15 @@ def find_gamepad_device(preferred: str | None = None) -> str | None:
 class HostGamepadService:
     """Background reader for Linux /dev/input/js* that drives a bound ArmController."""
 
-    def __init__(self, manager: ArmManager, device: str | None = None) -> None:
+    def __init__(
+        self,
+        manager: ArmManager,
+        device: str | None = None,
+        *,
+        recorder=None,
+    ) -> None:
         self.manager = manager
+        self.recorder = recorder
         self._preferred_device = device
         self.device = device or "/dev/input/js0"
         self._lock = threading.RLock()
@@ -388,6 +399,8 @@ class HostGamepadService:
             with self._lock:
                 self._was_moving = False
                 self._output_twist = [0.0] * 6
+            if self.recorder is not None:
+                self.recorder.cancel_workflow()
             self.manager.estop_all("Host Gamepad E-STOP")
             return
 
@@ -395,6 +408,20 @@ class HostGamepadService:
             return
         ctrl = self.manager.arms[arm_name]
         if not ctrl.is_connected:
+            return
+        # Y -> One-button home + start recording / stop & save + home
+        if btn == bm.get("y") and self.recorder is not None:
+            try:
+                self.recorder.toggle_with_homing(arm_name)
+            except Exception:
+                pass
+            return
+        # Select/Back -> Discard active recording + home
+        if btn == bm.get("select") and self.recorder is not None:
+            try:
+                self.recorder.discard_with_homing(arm_name)
+            except Exception:
+                pass
             return
         # A -> Open gripper, X -> Close gripper
         if btn == bm.get("a"):

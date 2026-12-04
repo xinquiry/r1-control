@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any
 
 import numpy as np
 
 from ..camera import CameraManager
+from ..controller import ControlMode
 from ..manager import ArmManager
+from ..poses import PoseStore
 from .storage import LeRobotDatasetStore
 
 
@@ -31,23 +34,30 @@ class TrajectoryRecorder:
         cameras: CameraManager,
         store: LeRobotDatasetStore,
         *,
+        poses: PoseStore | None = None,
         fps: int = 30,
         max_duration_s: float = 180.0,
     ) -> None:
         self.manager = manager
         self.cameras = cameras
         self.store = store
+        self.poses = poses
         self.fps = int(fps)
         self.max_duration_s = float(max_duration_s)
 
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()
+        self._workflow_cancel = threading.Event()
         self._thread: threading.Thread | None = None
 
         self._active = False
+        self._preparing = False
+        self._saving = False
         self._arm_name: str | None = None
         self._arm_side: str = ""
         self._task: str = ""
+        self._default_task: str = ""
+        self._default_record_video: bool = True
         self._record_video: bool = False
         self._record_wrist_video: bool = False
         self._record_scene_video: bool = False
@@ -58,6 +68,9 @@ class TrajectoryRecorder:
         self._video_frames: list[np.ndarray] = []
         self._scene_video_frames: list[np.ndarray] = []
         self._last_error: str | None = None
+        self._event_seq: int = 0
+        self._last_event: str = ""
+        self._last_saved_episode: dict[str, Any] | None = None
 
     def _find_scene_camera_name(self) -> str | None:
         if "scene" in self.cameras.cameras and self.cameras.cameras["scene"].exists:
@@ -67,13 +80,40 @@ class TrajectoryRecorder:
                 return name
         return None
 
-    def state_dict(self) -> dict:
+    def _bump_event_locked(
+        self,
+        event: str,
+        *,
+        episode: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        self._event_seq += 1
+        self._last_event = event
+        if episode is not None:
+            self._last_saved_episode = dict(episode)
+        if error is not None:
+            self._last_error = error
+
+    def set_defaults(
+        self, *, task: str | None = None, record_video: bool | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            if task is not None:
+                self._default_task = task.strip()
+            if record_video is not None:
+                self._default_record_video = bool(record_video)
+            return self.state_dict()
+
+    def state_dict(self) -> dict[str, Any]:
         with self._lock:
             duration_s = (time.monotonic() - self._start_t) if self._active else 0.0
             return {
                 "recording": self._active,
+                "preparing": self._preparing,
+                "saving": self._saving,
                 "arm": self._arm_name,
                 "task": self._task,
+                "default_task": self._default_task,
                 "record_video": self._record_video,
                 "record_wrist_video": self._record_wrist_video,
                 "record_scene_video": self._record_scene_video,
@@ -81,9 +121,12 @@ class TrajectoryRecorder:
                 "frames": len(self._frames),
                 "duration_s": round(duration_s, 2),
                 "error": self._last_error,
+                "event_seq": self._event_seq,
+                "last_event": self._last_event,
+                "last_saved_episode": self._last_saved_episode,
             }
 
-    def start(self, arm_name: str, *, task: str = "", record_video: bool = True) -> dict:
+    def start(self, arm_name: str, *, task: str = "", record_video: bool = True) -> dict[str, Any]:
         ctrl = self.manager.get(arm_name)
         if not ctrl.is_connected:
             raise RuntimeError(f"{arm_name}: connect arm before recording")
@@ -91,6 +134,11 @@ class TrajectoryRecorder:
         with self._lock:
             if self._active:
                 raise RuntimeError(f"Already recording on {self._arm_name}")
+            clean_task = task.strip()
+            if clean_task:
+                self._default_task = clean_task
+            self._default_record_video = bool(record_video)
+
             has_wrist = arm_name in self.cameras.cameras and self.cameras.cameras[arm_name].exists
             scene_name = self._find_scene_camera_name()
             has_scene = scene_name is not None
@@ -101,7 +149,7 @@ class TrajectoryRecorder:
             self._active = True
             self._arm_name = arm_name
             self._arm_side = ctrl.config.side
-            self._task = task.strip()
+            self._task = clean_task or self._default_task
             self._record_wrist_video = rec_wrist
             self._record_scene_video = rec_scene
             self._scene_cam_name = scene_name if rec_scene else None
@@ -119,7 +167,7 @@ class TrajectoryRecorder:
             self._thread.start()
             return self.state_dict()
 
-    def stop(self, *, discard: bool = False) -> dict | None:
+    def stop(self, *, discard: bool = False) -> dict[str, Any] | None:
         self._stop_evt.set()
         with self._lock:
             thread = self._thread
@@ -172,6 +220,155 @@ class TrajectoryRecorder:
             video_frames_bgr=wrist_out,
             scene_video_frames_bgr=scene_out,
         )
+
+    def cancel_workflow(self) -> None:
+        """Abort any pending homing-to-record transition (e.g. on E-STOP)."""
+        self._workflow_cancel.set()
+
+    def _move_to_ready_or_home(self, arm_name: str, *, timeout_s: float = 8.0) -> bool:
+        """Smoothly move via 7-axis S-curve to saved 'ready' pose (if any) or safe 'home'."""
+        ctrl = self.manager.get(arm_name)
+        if not ctrl.is_connected or ctrl.mode in (ControlMode.FAULT, ControlMode.SETTLING):
+            return False
+
+        ready_pose = self.poses.get_pose(arm_name, "ready") if self.poses is not None else None
+        if ready_pose is not None:
+            ctrl.move_to_joint_pose(
+                ready_pose.q_rad,
+                gripper_opening=(
+                    ready_pose.gripper_opening
+                    if ready_pose.gripper_opening is not None
+                    else 1.0
+                ),
+            )
+        else:
+            ctrl.go_home(settle_and_disconnect=False)
+            try:
+                ctrl.set_gripper_opening(1.0)
+            except Exception:
+                pass
+
+        deadline = time.monotonic() + timeout_s
+        time.sleep(0.06)
+        while time.monotonic() < deadline:
+            if self._workflow_cancel.is_set():
+                return False
+            st = ctrl.state_dict()
+            if not st["connected"] or st["mode"] in ("fault", "settling", "idle", "disconnected"):
+                return False
+            if not st.get("motion_active", False):
+                break
+            time.sleep(0.05)
+
+        if self._workflow_cancel.is_set():
+            return False
+        st = ctrl.state_dict()
+        if not st["connected"] or st["mode"] in ("fault", "settling", "idle", "disconnected"):
+            return False
+        ctrl.set_mode(ControlMode.CARTESIAN)
+        return True
+
+    def toggle_with_homing(self, arm_name: str) -> dict[str, Any]:
+        """One-button data collection toggle (e.g. gamepad Y button):
+
+        - When idle: smoothly return to 'ready' (or 'home'), switch to CARTESIAN, and start recording.
+        - When recording: stop & save episode immediately, then smoothly return to 'ready' (or 'home').
+        Runs asynchronously so the 30 Hz gamepad thread never blocks.
+        """
+        with self._lock:
+            if self._preparing or self._saving:
+                return self.state_dict()
+            currently_recording = self._active
+            rec_arm = self._arm_name or arm_name
+            task = self._default_task
+            rec_video = self._default_record_video
+            self._workflow_cancel.clear()
+            if currently_recording:
+                self._saving = True
+            else:
+                self._preparing = True
+                self._arm_name = arm_name
+                self._last_error = None
+
+        if currently_recording:
+            threading.Thread(
+                target=self._stop_and_home_worker,
+                args=(rec_arm, False),
+                name=f"r1-rec-stop-{rec_arm}",
+                daemon=True,
+            ).start()
+        else:
+            threading.Thread(
+                target=self._home_and_start_worker,
+                args=(arm_name, task, rec_video),
+                name=f"r1-rec-prep-{arm_name}",
+                daemon=True,
+            ).start()
+        return self.state_dict()
+
+    def discard_with_homing(self, arm_name: str | None = None) -> dict[str, Any]:
+        """Discard the active recording (e.g. gamepad Select/Back) and return to ready/home."""
+        with self._lock:
+            if not self._active or self._saving:
+                return self.state_dict()
+            rec_arm = self._arm_name or arm_name or ""
+            self._workflow_cancel.clear()
+            self._saving = True
+
+        threading.Thread(
+            target=self._stop_and_home_worker,
+            args=(rec_arm, True),
+            name=f"r1-rec-discard-{rec_arm}",
+            daemon=True,
+        ).start()
+        return self.state_dict()
+
+    def _home_and_start_worker(self, arm_name: str, task: str, record_video: bool) -> None:
+        try:
+            ok = self._move_to_ready_or_home(arm_name)
+            if not ok:
+                with self._lock:
+                    self._preparing = False
+                    self._arm_name = None
+                    self._bump_event_locked("cancelled", error=f"{arm_name}: homing aborted")
+                return
+            with self._lock:
+                self._preparing = False
+                self._arm_name = None
+            self.start(arm_name, task=task, record_video=record_video)
+            with self._lock:
+                self._bump_event_locked("started")
+        except Exception as exc:
+            with self._lock:
+                self._preparing = False
+                self._arm_name = None
+                self._bump_event_locked("error", error=str(exc))
+
+    def _stop_and_home_worker(self, arm_name: str, discard: bool) -> None:
+        ep: dict[str, Any] | None = None
+        err: str | None = None
+        try:
+            ep = self.stop(discard=discard)
+        except Exception as exc:
+            err = str(exc)
+
+        # Return arm to ready/home AFTER recording has stopped so homing never pollutes the episode.
+        if arm_name and not self._workflow_cancel.is_set():
+            try:
+                self._move_to_ready_or_home(arm_name)
+            except Exception:
+                pass
+
+        with self._lock:
+            self._saving = False
+            if err is not None:
+                self._bump_event_locked("error", error=err)
+            elif discard:
+                self._bump_event_locked("discarded")
+            elif ep is not None:
+                self._bump_event_locked("saved", episode=ep)
+            else:
+                self._bump_event_locked("stopped")
 
     def _record_loop(self) -> None:
         period = 1.0 / max(1, self.fps)

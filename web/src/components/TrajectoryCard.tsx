@@ -9,7 +9,7 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { deleteApi, fetchRecordings, postApi } from "../api/client";
 import type {
@@ -50,6 +50,7 @@ export function TrajectoryCard({
   const [busy, setBusy] = useState(false);
   const [previewEp, setPreviewEp] = useState<EpisodeMeta | null>(null);
   const [previewCam, setPreviewCam] = useState<"wrist" | "scene">("wrist");
+  const lastEventSeqRef = useRef<number>(recording?.event_seq ?? 0);
 
   const reload = useCallback(async () => {
     try {
@@ -63,6 +64,51 @@ export function TrajectoryCard({
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  // Sync task name & camera toggle to backend so Gamepad Y button reuses them automatically.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      postApi("/api/recordings/config", {
+        task: taskInput.trim(),
+        record_video: recordVideo,
+      }).catch(() => {});
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [taskInput, recordVideo]);
+
+  // Auto-refresh list & toast when gamepad Y / Select starts, saves, or discards an episode.
+  useEffect(() => {
+    const seq = recording?.event_seq ?? 0;
+    if (seq === 0 || seq === lastEventSeqRef.current) return;
+    lastEventSeqRef.current = seq;
+    const ev = recording?.last_event;
+    if (ev === "started") {
+      onNotify(t("recorder.started"));
+    } else if (ev === "saved") {
+      const ep = recording?.last_saved_episode;
+      if (ep) {
+        onNotify(
+          t("recorder.savedOk", {
+            idx: String(ep.episode_index).padStart(3, "0"),
+            frames: ep.length,
+          })
+        );
+      }
+      void reload();
+    } else if (ev === "discarded") {
+      onNotify(t("recorder.discarded"));
+    } else if (ev === "error" && recording?.error) {
+      onNotify(recording.error);
+    }
+  }, [
+    onNotify,
+    recording?.error,
+    recording?.event_seq,
+    recording?.last_event,
+    recording?.last_saved_episode,
+    reload,
+    t,
+  ]);
 
   const isRecThisArm = Boolean(recording?.recording && recording.arm === arm.name);
   const isRecAny = Boolean(recording?.recording);
@@ -103,7 +149,6 @@ export function TrajectoryCard({
             frames: res.episode.length,
           })
         );
-        setTaskInput("");
       }
       await reload();
     } catch (err) {
@@ -234,7 +279,17 @@ export function TrajectoryCard({
           )}
         </div>
 
-        {/* Live Recording Status */}
+        {/* Live Preparing / Saving / Recording Status */}
+        {recording?.preparing && (
+          <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300">
+            <span className="font-medium">{t("recorder.preparingHome")}</span>
+          </div>
+        )}
+        {recording?.saving && (
+          <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300">
+            <span className="font-medium">{t("recorder.savingAndHoming")}</span>
+          </div>
+        )}
         {isRecThisArm && recording && (
           <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-300">
             <div className="flex items-center gap-2 font-medium">
@@ -242,7 +297,7 @@ export function TrajectoryCard({
               <span>{t("recorder.recordingLive")}</span>
               {recording.record_video && (
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-red-500/20 font-mono">
-                  MP4
+                  {recording.record_wrist_video && recording.record_scene_video ? "MP4 ×2" : "MP4"}
                 </span>
               )}
             </div>

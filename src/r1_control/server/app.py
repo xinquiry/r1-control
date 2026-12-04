@@ -127,6 +127,16 @@ class RecordStopRequest(BaseModel):
     discard: bool = False
 
 
+class RecordConfigRequest(BaseModel):
+    task: str | None = None
+    record_video: bool | None = None
+
+
+class RecordToggleRequest(BaseModel):
+    arm: str
+    discard: bool = False
+
+
 class PlaybackStartRequest(BaseModel):
     arm: str | None = None
     speed: float = Field(default=1.0, ge=0.2, le=2.0)
@@ -156,11 +166,11 @@ def _resolve_rpy_rad(req: CartesianTargetRequest) -> list[float] | None:
 
 def create_app(manager: ArmManager) -> FastAPI:
     cameras = CameraManager(manager.config, mock=manager.mock)
-    host_gamepad = HostGamepadService(manager)
     poses = PoseStore(manager.config.poses_file)
     rec_store = LeRobotDatasetStore(manager.config.recordings_dir, default_fps=30)
-    recorder = TrajectoryRecorder(manager, cameras, rec_store, fps=30)
+    recorder = TrajectoryRecorder(manager, cameras, rec_store, poses=poses, fps=30)
     player = TrajectoryPlayer(manager, rec_store)
+    host_gamepad = HostGamepadService(manager, recorder=recorder)
 
     def _auto_save_last(ctrl) -> None:
         snap = ctrl.current_pose_snapshot()
@@ -557,6 +567,7 @@ def create_app(manager: ArmManager) -> FastAPI:
     @app.post("/api/estop")
     async def estop():
         player.stop()
+        recorder.cancel_workflow()
         return {"arms": manager.estop_all("Web UI E-STOP")}
 
     @app.get("/api/recordings")
@@ -567,6 +578,19 @@ def create_app(manager: ArmManager) -> FastAPI:
             "recording": recorder.state_dict(),
             "playback": player.state_dict(),
         }
+
+    @app.post("/api/recordings/config")
+    async def configure_recording(req: RecordConfigRequest):
+        return recorder.set_defaults(task=req.task, record_video=req.record_video)
+
+    @app.post("/api/recordings/toggle")
+    async def toggle_recording(req: RecordToggleRequest):
+        _get_arm_or_404(manager, req.arm)
+        if player.state_dict()["active"]:
+            raise HTTPException(status_code=400, detail="Stop playback before recording")
+        if req.discard:
+            return recorder.discard_with_homing(req.arm)
+        return recorder.toggle_with_homing(req.arm)
 
     @app.post("/api/recordings/start")
     async def start_recording(req: RecordStartRequest):

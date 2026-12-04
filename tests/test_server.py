@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from fastapi.testclient import TestClient
 
 from r1_control.config import load_config
@@ -152,11 +154,67 @@ def test_linux_gamepad_mapping_shanwan_and_xpad():
     bm_sw = resolve_button_indices(
         [0x130, 0x131, 0x132, 0x133, 0x134, 0x135, 0x136, 0x137, 0x138, 0x139, 0x13A, 0x13B]
     )
-    assert bm_sw == {"a": 0, "b": 1, "x": 3, "lb": 6, "rb": 7, "start": 11}
+    assert bm_sw == {"a": 0, "b": 1, "x": 3, "y": 4, "lb": 6, "rb": 7, "select": 10, "start": 11}
 
     # Xbox 360 xpad (045e:028e): [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, HAT0X, HAT0Y]
     am_xb = resolve_axis_indices([0, 1, 2, 3, 4, 5, 16, 17])
     assert am_xb == {"lx": 0, "ly": 1, "rx": 3, "ry": 4, "lt": 2, "rt": 5}
+    bm_xb = resolve_button_indices(
+        [0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x13A, 0x13B, 0x13C, 0x13D, 0x13E]
+    )
+    assert bm_xb == {"a": 0, "b": 1, "x": 2, "y": 3, "lb": 4, "rb": 5, "select": 6, "start": 7}
+
+
+def test_one_button_home_and_record_toggle(tmp_path):
+    cfg = load_config()
+    cfg.poses_file = tmp_path / "poses.json"
+    cfg.recordings_dir = tmp_path / "recordings"
+    mgr = ArmManager(cfg, mock=True)
+    app = create_app(mgr)
+
+    with TestClient(app) as client:
+        assert client.post("/api/arms/arm4/connect").status_code == 200
+        assert (
+            client.post(
+                "/api/recordings/config",
+                json={"task": "pick up the striped cup", "record_video": True},
+            ).status_code
+            == 200
+        )
+
+        # Press Y #1 -> auto-home, switch to cartesian, and start recording
+        r1 = client.post("/api/recordings/toggle", json={"arm": "arm4", "discard": False})
+        assert r1.status_code == 200
+
+        deadline = time.monotonic() + 5.0
+        rec = {}
+        while time.monotonic() < deadline:
+            rec = client.get("/api/recordings").json()["recording"]
+            if rec["recording"]:
+                break
+            time.sleep(0.05)
+        assert rec["recording"] is True
+        assert rec["task"] == "pick up the striped cup"
+        assert client.get("/api/arms").json()["arms"]["arm4"]["mode"] == "cartesian"
+
+        time.sleep(0.35)
+
+        # Press Y #2 -> stop & save episode, then auto-home
+        r2 = client.post("/api/recordings/toggle", json={"arm": "arm4", "discard": False})
+        assert r2.status_code == 200
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            rec = client.get("/api/recordings").json()["recording"]
+            if not rec["recording"] and not rec["saving"]:
+                break
+            time.sleep(0.05)
+        assert rec["last_event"] == "saved"
+        eps = client.get("/api/recordings").json()["episodes"]
+        assert len(eps) == 1
+        assert eps[0]["task"] == "pick up the striped cup"
+        assert eps[0]["has_wrist_video"] is True
+        assert eps[0]["has_scene_video"] is True
 
 
 def test_scene_rgbd_camera_endpoints():

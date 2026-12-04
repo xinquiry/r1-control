@@ -156,6 +156,8 @@ export function GamepadPanel({ arm, hostGamepad, send, onEstop, onTuning, onNoti
       const btnA = isPressed(0);
       const btnB = isPressed(1);
       const btnX = isPressed(2);
+      const btnY = isPressed(3);
+      const btnSelect = isPressed(8);
       const btnStart = isPressed(9);
 
       const rising = (idx: number, pressed: boolean) => {
@@ -167,11 +169,17 @@ export function GamepadPanel({ arm, hostGamepad, send, onEstop, onTuning, onNoti
       const estopPressed = rising(1, btnB) || rising(9, btnStart);
       const openPressed = rising(0, btnA);
       const closePressed = rising(2, btnX);
+      const recTogglePressed = rising(3, btnY);
+      const recDiscardPressed = rising(8, btnSelect);
 
       const cur = armRef.current;
       if (estopPressed) {
         wasMovingRef.current = false;
         onEstop();
+      } else if (recTogglePressed && cur.connected) {
+        postApi("/api/recordings/toggle", { arm: cur.name, discard: false }).catch(() => {});
+      } else if (recDiscardPressed && cur.connected) {
+        postApi("/api/recordings/toggle", { arm: cur.name, discard: true }).catch(() => {});
       } else if (cur.connected && cur.gripper?.detected) {
         if (openPressed) {
           send({ type: "gripper", arm: cur.name, opening: 1.0 });
@@ -429,6 +437,8 @@ export function GamepadPanel({ arm, hostGamepad, send, onEstop, onTuning, onNoti
             <span><strong>LB</strong>: {t("teleop.deadmanShort")}</span>
             <span><strong>RB</strong>: {t("teleop.rotShift")}</span>
             <span><strong>A / X</strong>: {t("gripper.open")} / {t("gripper.close")}</span>
+            <span><strong>Y</strong>: {t("teleop.recordToggle")}</span>
+            <span><strong>Select</strong>: {t("teleop.recordDiscard")}</span>
             <span><strong>B / Start</strong>: E-STOP</span>
           </div>
 
