@@ -36,7 +36,7 @@ r1-control/
 │   ├── r1-7a_sdk/                 # Git Submodule (宇树官方 R1-7A C++ SDK & 标定/模型)
 │   └── dex1_1_service/            # Git Submodule (宇树官方 Dex1-1 夹爪服务 & STL 网格)
 ├── assets/urdf/                   # 官方左/右臂 URDF
-├── cpp/                           # pybind11 原生总线封装
+├── cpp/                           # pybind11 原生总线封装（cpp/macos/ 为 macOS 原生后端）
 ├── src/r1_control/
 │   ├── config.py                  # Pydantic 配置加载
 │   ├── bus/                       # ArmBus 抽象 + NativeBus (pybind11) + MockBus
@@ -78,4 +78,8 @@ uv run r1 serve --host 0.0.0.0 --port 8090
 
 # 5. 启动面向 VLM 的 MCP Server（桥接运行中的 r1 serve）
 uv run r1 mcp --server-url http://127.0.0.1:8090
+
+# 6. （实验性）Mac 直连真机：同一条命令在 macOS 上编译原生后端，详见 cpp/macos/README.md
+./scripts/build_native.sh
+./scripts/serve_macos.sh          # 用 caffeinate 包装 r1 serve，防止 Mac 休眠
 ```
