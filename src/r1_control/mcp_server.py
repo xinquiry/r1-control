@@ -39,8 +39,10 @@ Coordinate system (`base_link`, Z-up right-handed, meters & degrees):
 - Home pose (`go_to_pose(arm, "home")`) is a self-supported folded cradle (J1=0).
 
 Recommended VLM closed-loop manipulation workflow:
-1. Call `list_arms()` and `get_robot_state(arm)` to inspect available arms, cameras, and current TCP pose.
-2. Call `capture_camera(arm)` to observe the scene (note: current wrist cameras are RGB-only with `depth_supported=false`; use small `move_tcp_delta` steps and re-capture to align visually).
+1. Call `list_arms()` and `get_robot_state(arm)` to inspect available arms, wrist cameras, scene RGB-D cameras, and current TCP pose.
+2. Observe with BOTH views when a third-person scene camera is available:
+   - Call `capture_multi_view(arm)` to grab wrist RGB + third-person scene RGB + scene depth heatmap & meter grid in one round-trip, OR
+   - Call `capture_scene_camera("scene", sample_points=[[u, v], ...])` for global workspace context & exact millimeter/meter depth readings, and `capture_camera(arm)` for fine eye-in-hand wrist alignment.
 3. Optional VLA data collection: call `start_recording(arm, task)` before executing and `stop_recording()` once the task succeeds to save a LeRobot v2.1 Parquet + MP4 episode.
 4. For large moves, call `check_ik(arm, xyz_m, rpy_deg)` first or move in bounded steps via `move_tcp_delta` (<= 12 cm per call).
 5. After `set_gripper(arm, 0.0)`, inspect `grasping` and `opening` in the response to verify whether an object was actually grasped before lifting.
@@ -298,7 +300,7 @@ def create_mcp_server(
 
     @mcp.tool()
     def list_arms() -> dict[str, Any]:
-        """List all configured R1-7A arms, backend mode (simulation/hardware), cameras, and capabilities."""
+        """List all configured R1-7A arms, third-person scene RGB-D cameras, backend mode, and capabilities."""
         arms_data = api.get_json("/api/arms")
         cams = api.get_json("/api/cameras").get("cameras", {})
         rec = api.get_json("/api/recordings").get("recording", {})
@@ -312,12 +314,25 @@ def create_mcp_server(
                 "mode": st["mode"],
                 "port_exists": st["port_exists"],
                 "rgb_camera": bool(cam and cam.get("exists")),
-                "depth_supported": False,
+                "depth_supported": bool(cam and cam.get("depth_supported")),
                 "tcp_xyz_m": (st.get("tcp") or {}).get("xyz_m"),
             }
+        scene_cams = {}
+        for cname, cam in cams.items():
+            if cam.get("role") == "scene":
+                scene_cams[cname] = {
+                    "label": cam.get("label", cname),
+                    "rgb_available": bool(cam.get("exists")),
+                    "depth_supported": bool(cam.get("depth_supported")),
+                    "min_depth_m": cam.get("min_depth_m"),
+                    "max_depth_m": cam.get("max_depth_m"),
+                    "error": cam.get("error"),
+                    "depth_error": cam.get("depth_error"),
+                }
         return {
             "backend": "simulation" if arms_data.get("mock") else "hardware",
             "arms": summary,
+            "scene_cameras": scene_cams,
             "recording": {
                 "active": bool(rec.get("recording", False)),
                 "arm": rec.get("arm"),
@@ -333,6 +348,98 @@ def create_mcp_server(
         rec = api.get_json("/api/recordings").get("recording")
         return _compact_arm_state(state, camera_info=cam, recording=rec)
 
+    def _capture_scene_parts(
+        camera: str,
+        *,
+        include_depth: bool = True,
+        overlay_grid: bool = True,
+        sample_points: list[list[float]] | None = None,
+    ) -> tuple[dict[str, Any], list[ImageContent]]:
+        cams = api.get_json("/api/cameras").get("cameras", {})
+        cam = cams.get(camera)
+        if not cam:
+            avail = [n for n, c in cams.items() if c.get("role") == "scene"]
+            return (
+                {
+                    "camera": camera,
+                    "view": "scene_eye_to_hand",
+                    "camera_available": False,
+                    "depth_supported": False,
+                    "available_scene_cameras": avail,
+                    "reason": f"Scene camera '{camera}' is not configured.",
+                },
+                [],
+            )
+
+        images: list[ImageContent] = []
+        image_order: list[str] = []
+        meta: dict[str, Any] = {
+            "camera": camera,
+            "label": cam.get("label", camera),
+            "view": "scene_eye_to_hand",
+            "camera_available": False,
+            "overlay_grid": overlay_grid,
+            "depth_supported": bool(cam.get("depth_supported")),
+        }
+
+        if cam.get("exists"):
+            try:
+                raw_jpg = api.get_bytes(f"/api/cameras/{camera}/snapshot")
+                if overlay_grid:
+                    out_jpg, w, h = _overlay_servoing_grid(raw_jpg)
+                else:
+                    out_jpg = raw_jpg
+                    w, h = _image_dimensions(raw_jpg)
+                meta["camera_available"] = True
+                meta["resolution"] = [w, h]
+                images.append(Image(data=out_jpg, format="jpeg").to_image_content())
+                image_order.append("scene_rgb")
+            except ToolError as exc:
+                meta["rgb_error"] = str(exc)
+        else:
+            meta["rgb_error"] = cam.get("error") or "Scene RGB device not detected."
+
+        if include_depth and cam.get("depth_supported"):
+            pts_query = ""
+            if sample_points:
+                pairs = []
+                for pt in sample_points:
+                    if isinstance(pt, (list, tuple)) and len(pt) == 2:
+                        pairs.append(f"{float(pt[0]):.4f},{float(pt[1]):.4f}")
+                if pairs:
+                    pts_query = f"?points={';'.join(pairs)}"
+            try:
+                depth_summary = api.get_json(f"/api/cameras/{camera}/depth/summary{pts_query}")
+                meta["depth"] = {
+                    k: depth_summary[k]
+                    for k in (
+                        "resolution",
+                        "range_m",
+                        "valid_ratio",
+                        "min_m",
+                        "max_m",
+                        "center_m",
+                        "grid_m",
+                        "sampled_points",
+                    )
+                    if k in depth_summary
+                }
+            except ToolError as exc:
+                meta["depth_error"] = str(exc)
+
+            try:
+                grid_flag = "true" if overlay_grid else "false"
+                dep_jpg = api.get_bytes(
+                    f"/api/cameras/{camera}/depth/snapshot?overlay_grid={grid_flag}"
+                )
+                images.append(Image(data=dep_jpg, format="jpeg").to_image_content())
+                image_order.append("scene_depth_colormap")
+            except ToolError as exc:
+                meta.setdefault("depth_error", str(exc))
+
+        meta["images"] = image_order
+        return meta, images
+
     @mcp.tool()
     def capture_camera(arm: str, overlay_grid: bool = True) -> list[TextContent | ImageContent]:
         """Capture an RGB frame from the arm's wrist camera plus pose metadata.
@@ -341,13 +448,16 @@ def create_mcp_server(
         instead of failing. When `overlay_grid=True`, adds a 3x3 alignment grid + center crosshair.
         """
         state, _ = api.get_arm(arm)
-        cam = api.get_camera_info(arm)
+        cams = api.get_json("/api/cameras").get("cameras", {})
+        cam = cams.get(arm)
+        scene_cams = [n for n, c in cams.items() if c.get("role") == "scene" and (c.get("exists") or c.get("depth_supported"))]
         tcp = state.get("tcp") or {}
         if not cam or not cam.get("exists"):
             meta = {
                 "arm": arm,
                 "camera_available": False,
                 "depth_supported": False,
+                "available_scene_cameras": scene_cams,
                 "reason": "No wrist camera configured or device not present for this arm.",
                 "tcp_xyz_m": tcp.get("xyz_m"),
                 "tcp_rpy_deg": tcp.get("rpy_deg"),
@@ -367,7 +477,8 @@ def create_mcp_server(
             "view": "wrist_eye_in_hand",
             "resolution": [w, h],
             "overlay_grid": overlay_grid,
-            "depth_supported": False,
+            "depth_supported": bool(cam.get("depth_supported")),
+            "available_scene_cameras": scene_cams,
             "tcp_xyz_m": tcp.get("xyz_m"),
             "tcp_rpy_deg": tcp.get("rpy_deg"),
             "gripper_opening": (state.get("gripper") or {}).get("opening"),
@@ -377,6 +488,90 @@ def create_mcp_server(
             TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
             Image(data=out_jpg, format="jpeg").to_image_content(),
         ]
+
+    @mcp.tool()
+    def capture_scene_camera(
+        camera: str = "scene",
+        include_depth: bool = True,
+        overlay_grid: bool = True,
+        sample_points: list[list[float]] | None = None,
+    ) -> list[TextContent | ImageContent]:
+        """Capture third-person scene RGB + 16-bit millimeter Depth heatmap & metric summary.
+
+        Returns JSON metadata (with 3x3 grid median depths in meters), Scene RGB JPEG, and
+        colorized Depth JPEG (near=warm red/orange, far=cool blue, labeled in meters).
+        Optional `sample_points` accepts normalized `[[u, v], ...]` in [0..1] to query exact
+        depth (m) and camera-frame 3D coordinates `[x, y, z]` at specific image locations.
+        """
+        meta, images = _capture_scene_parts(
+            camera,
+            include_depth=include_depth,
+            overlay_grid=overlay_grid,
+            sample_points=sample_points,
+        )
+        return [TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)), *images]
+
+    @mcp.tool()
+    def capture_multi_view(
+        arm: str,
+        scene_camera: str = "scene",
+        include_depth: bool = True,
+        overlay_grid: bool = True,
+    ) -> list[TextContent | ImageContent]:
+        """Capture arm wrist RGB + third-person scene RGB + scene Depth + arm state in one call.
+
+        Ideal for closed-loop VLM visual servoing: reduces round-trips and gives simultaneous
+        global spatial context (scene RGB-D) and fine gripper alignment (wrist RGB).
+        """
+        state, _ = api.get_arm(arm)
+        cams = api.get_json("/api/cameras").get("cameras", {})
+        wrist_cam = cams.get(arm)
+        tcp = state.get("tcp") or {}
+
+        images: list[ImageContent] = []
+        image_order: list[str] = []
+
+        wrist_meta: dict[str, Any] = {
+            "arm": arm,
+            "camera_available": False,
+            "view": "wrist_eye_in_hand",
+        }
+        if wrist_cam and wrist_cam.get("exists"):
+            try:
+                raw_jpg = api.get_bytes(f"/api/cameras/{arm}/snapshot")
+                if overlay_grid:
+                    out_jpg, w, h = _overlay_servoing_grid(raw_jpg)
+                else:
+                    out_jpg = raw_jpg
+                    w, h = _image_dimensions(raw_jpg)
+                wrist_meta["camera_available"] = True
+                wrist_meta["resolution"] = [w, h]
+                images.append(Image(data=out_jpg, format="jpeg").to_image_content())
+                image_order.append("wrist_rgb")
+            except ToolError as exc:
+                wrist_meta["error"] = str(exc)
+
+        scene_meta, scene_images = _capture_scene_parts(
+            scene_camera,
+            include_depth=include_depth,
+            overlay_grid=overlay_grid,
+        )
+        images.extend(scene_images)
+        image_order.extend(scene_meta.get("images", []))
+
+        combined = {
+            "arm": arm,
+            "connected": bool(state.get("connected")),
+            "mode": state.get("mode"),
+            "tcp_xyz_m": tcp.get("xyz_m"),
+            "tcp_rpy_deg": tcp.get("rpy_deg"),
+            "gripper_opening": (state.get("gripper") or {}).get("opening"),
+            "gripper_grasping": bool((state.get("gripper") or {}).get("grasping", False)),
+            "images": image_order,
+            "wrist": wrist_meta,
+            "scene": scene_meta,
+        }
+        return [TextContent(type="text", text=json.dumps(combined, ensure_ascii=False)), *images]
 
     @mcp.tool()
     def connect_arm(arm: str) -> dict[str, Any]:

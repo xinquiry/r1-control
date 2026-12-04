@@ -88,6 +88,8 @@ export function App() {
   };
 
   const activeArm = selectedArm ? arms[selectedArm] : undefined;
+  const sceneCamera =
+    cameras.scene ?? Object.values(cameras).find((cam) => cam.role === "scene");
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex flex-col transition-colors">
@@ -181,6 +183,7 @@ export function App() {
             isMock={isMock}
             dark={dark}
             camera={cameras[activeArm.name]}
+            sceneCamera={sceneCamera}
             hostGamepad={hostGamepad}
             recording={recording}
             playback={playback}

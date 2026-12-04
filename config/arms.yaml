@@ -97,3 +97,23 @@ arms:
     calibration: third_party/r1-7a_sdk/config/joint_calib_right.txt
     urdf: assets/urdf/r1_right.urdf
     camera: /dev/v4l/by-id/usb-JR0002_JR0002_JR0002-video-index0
+
+# Third-person / scene RGB-D cameras (eye-to-hand).
+# `auto:<pattern>` dynamically discovers both the RGB (MJPG/YUYV) and 16-bit Depth (Z16)
+# V4L2 nodes on the matching USB camera, avoiding Linux udev by-id symlink collisions.
+scene_cameras:
+  scene:
+    label: Orbbec Gemini 335
+    device: auto:Orbbec_Gemini_335
+    depth_device: auto:Orbbec_Gemini_335
+    width: 640
+    height: 480
+    fps: 30
+    depth_scale_m: 0.001
+    min_depth_m: 0.15
+    max_depth_m: 2.50
+    # Approximate pinhole intrinsics for Orbbec Gemini 335 at 640x480 (~69 deg HFOV).
+    fx: 455.0
+    fy: 455.0
+    cx: 320.0
+    cy: 240.0

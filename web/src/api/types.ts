@@ -99,12 +99,20 @@ export interface ArmState {
 
 export interface CameraInfo {
   name: string;
+  role?: "wrist" | "scene";
   device: string;
   label: string;
   exists: boolean;
   mock: boolean;
   active: boolean;
   error: string | null;
+  depth_supported?: boolean;
+  depth_device?: string | null;
+  depth_exists?: boolean;
+  depth_active?: boolean;
+  depth_error?: string | null;
+  min_depth_m?: number;
+  max_depth_m?: number;
 }
 
 export interface HostGamepadState {

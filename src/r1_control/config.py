@@ -102,11 +102,29 @@ class ArmConfig(BaseModel):
         return v
 
 
+class SceneCameraConfig(BaseModel):
+    name: str
+    label: str = ""
+    device: str
+    depth_device: str | None = None
+    width: int = 640
+    height: int = 480
+    fps: int = 30
+    depth_scale_m: float = 0.001
+    min_depth_m: float = 0.15
+    max_depth_m: float = 2.50
+    fx: float | None = None
+    fy: float | None = None
+    cx: float | None = None
+    cy: float | None = None
+
+
 class SystemConfig(BaseModel):
     sdk_dir: Path = Path("/home/xy/arm/r1-7a_upstream")
     poses_file: Path = Path("results/poses.json")
     recordings_dir: Path = Path("results/recordings")
     arms: dict[str, ArmConfig]
+    scene_cameras: dict[str, SceneCameraConfig] = Field(default_factory=dict)
 
     def get_arm(self, name: str) -> ArmConfig:
         if name not in self.arms:
@@ -149,6 +167,16 @@ def load_config(path: str | Path | None = None) -> SystemConfig:
         merged["calibration"] = _resolve_path(merged["calibration"], root)
         arms[name] = ArmConfig.model_validate(merged)
 
+    scene_cameras: dict[str, SceneCameraConfig] = {}
+    for name, item in (raw.get("scene_cameras") or {}).items():
+        merged = dict(item or {})
+        merged["name"] = name
+        scene_cameras[name] = SceneCameraConfig.model_validate(merged)
+
     return SystemConfig(
-        sdk_dir=sdk_dir, poses_file=poses_file, recordings_dir=recordings_dir, arms=arms
+        sdk_dir=sdk_dir,
+        poses_file=poses_file,
+        recordings_dir=recordings_dir,
+        arms=arms,
+        scene_cameras=scene_cameras,
     )

@@ -30,7 +30,7 @@ import type {
   RecordingState,
 } from "../api/types";
 import { ArmView3D } from "../components/ArmView3D";
-import { CameraView } from "../components/CameraView";
+import { CameraView, type CameraViewMode } from "../components/CameraView";
 import { GripperCard } from "../components/GripperCard";
 import { JointControlPanel } from "../components/JointControlPanel";
 import { PoseCard } from "../components/PoseCard";
@@ -44,6 +44,7 @@ interface Props {
   isMock: boolean;
   dark: boolean;
   camera: CameraInfo | undefined;
+  sceneCamera?: CameraInfo | undefined;
   hostGamepad: HostGamepadState | null;
   recording: RecordingState | null;
   playback: PlaybackState | null;
@@ -120,6 +121,7 @@ export function ArmPage({
   isMock,
   dark,
   camera,
+  sceneCamera,
   hostGamepad,
   recording,
   playback,
@@ -131,6 +133,7 @@ export function ArmPage({
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [teleopSource, setTeleopSource] = useState<"keyboard" | "gamepad">("keyboard");
+  const [camViewMode, setCamViewMode] = useState<CameraViewMode>("wrist");
   const [layout, setLayout] = useState<Layout>(() => loadSavedLayout());
   const { width, containerRef, mounted } = useContainerWidth({ initialWidth: 1200 });
 
@@ -410,14 +413,46 @@ export function ArmPage({
 
             <div key="camera">
               <CardShell
-                title={isMock ? t("view.virtualWristCam") : t("view.camera")}
+                title={
+                  camViewMode === "wrist" && isMock ? t("view.virtualWristCam") : t("view.camera")
+                }
                 icon={<Camera className="w-3.5 h-3.5 text-sky-500" />}
+                right={
+                  sceneCamera ? (
+                    <div className="inline-flex p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                      {(
+                        [
+                          ["wrist", t("view.tabWrist")],
+                          ["scene", t("view.tabScene")],
+                          ...(sceneCamera.depth_supported
+                            ? ([["depth", t("view.tabDepth")]] as const)
+                            : []),
+                          ["dual", t("view.tabDual")],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          onClick={() => setCamViewMode(mode)}
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition ${
+                            camViewMode === mode
+                              ? "bg-white dark:bg-sky-500 text-slate-900 dark:text-slate-950 shadow-sm"
+                              : "text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  ) : undefined
+                }
                 bodyClass="p-0 overflow-hidden"
               >
                 <CameraView
                   armName={arm.name}
                   isMock={isMock}
                   camera={camera}
+                  sceneCamera={sceneCamera}
+                  viewMode={sceneCamera ? camViewMode : "wrist"}
                   tcp={arm.tcp}
                   gripperOpening={arm.gripper?.opening ?? 1.0}
                   dark={dark}

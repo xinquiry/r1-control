@@ -167,8 +167,15 @@
     "floorGuard": "触发桌面 Z 下限保护"
   },
   "view": {
-    "camera": "夹爪实时画面",
+    "camera": "实时画面",
     "virtualWristCam": "仿真腕部视角 (Eye-in-Hand)",
+    "tabWrist": "腕部",
+    "tabScene": "场景",
+    "tabDepth": "深度",
+    "tabDual": "双视",
+    "sceneCamera": "场景 RGB-D 相机",
+    "noSceneCamera": "未检测到场景相机",
+    "depthUnavailable": "深度流不可用",
     "urdf3d": "3D URDF 模型",
     "loadingMesh": "正在加载 URDF + Dex1 模型...",
     "orbitHint": "拖拽旋转 · 滚轮缩放",

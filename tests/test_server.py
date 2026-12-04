@@ -157,3 +157,42 @@ def test_linux_gamepad_mapping_shanwan_and_xpad():
     # Xbox 360 xpad (045e:028e): [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, HAT0X, HAT0Y]
     am_xb = resolve_axis_indices([0, 1, 2, 3, 4, 5, 16, 17])
     assert am_xb == {"lx": 0, "ly": 1, "rx": 3, "ry": 4, "lt": 2, "rt": 5}
+
+
+def test_scene_rgbd_camera_endpoints():
+    cfg = load_config()
+    mgr = ArmManager(cfg, mock=True)
+    app = create_app(mgr)
+
+    with TestClient(app) as client:
+        cams = client.get("/api/cameras").json()["cameras"]
+        assert "scene" in cams
+        assert cams["scene"]["role"] == "scene"
+        assert cams["scene"]["depth_supported"] is True
+
+        # Scene RGB snapshot
+        r_rgb = client.get("/api/cameras/scene/snapshot")
+        assert r_rgb.status_code == 200
+        assert r_rgb.headers["content-type"].startswith("image/jpeg")
+        assert len(r_rgb.content) > 500
+
+        # Scene colorized depth snapshot (with 3x3 overlay)
+        r_dep = client.get("/api/cameras/scene/depth/snapshot?overlay_grid=true")
+        assert r_dep.status_code == 200
+        assert r_dep.headers["content-type"].startswith("image/jpeg")
+        assert len(r_dep.content) > 500
+
+        # Scene metric depth summary + arbitrary (u, v) sampling
+        r_sum = client.get("/api/cameras/scene/depth/summary?points=0.5,0.46;0.28,0.65")
+        assert r_sum.status_code == 200
+        body = r_sum.json()
+        assert body["depth_supported"] is True
+        assert 0.5 < body["center_m"] < 1.5
+        assert len(body["grid_m"]) == 9
+        assert len(body["sampled_points"]) == 2
+        assert abs(body["sampled_points"][0]["depth_m"] - 0.78) < 0.05
+        assert abs(body["sampled_points"][1]["depth_m"] - 0.68) < 0.05
+
+        # Wrist camera has no depth -> clean 404
+        assert client.get("/api/cameras/arm4/depth/snapshot").status_code == 404
+        assert client.get("/api/cameras/arm4/depth/summary").status_code == 404

@@ -10,6 +10,7 @@ from pathlib import Path
 import uvicorn
 
 from .bus import is_native_available
+from .camera import resolve_v4l2_device
 from .config import load_config, repo_root
 from .manager import ArmManager
 from .server import create_app
@@ -32,6 +33,16 @@ def _cmd_devices(args) -> int:
             f"| calib={'OK' if calib_ok else 'MISSING'} "
             f"| urdf={'OK' if urdf_ok else 'MISSING'}{cam_str}"
         )
+    if cfg.scene_cameras:
+        print("Scene cameras:")
+        for name, sc in cfg.scene_cameras.items():
+            rgb_node = resolve_v4l2_device(sc.device, want_depth=False)
+            dep_node = resolve_v4l2_device(sc.depth_device, want_depth=True) if sc.depth_device else None
+            print(
+                f"  {name:8s} ({sc.label or name}) "
+                f"| rgb={'OK' if rgb_node else 'MISSING'}({rgb_node or sc.device}) "
+                f"| depth={'OK' if dep_node else ('MISSING' if sc.depth_device else 'NONE')}({dep_node or sc.depth_device})"
+            )
     return 0
 
 

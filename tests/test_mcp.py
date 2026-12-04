@@ -51,6 +51,8 @@ def test_mcp_full_vlm_workflow_and_vla_recording(tmp_path):
             "list_arms",
             "get_robot_state",
             "capture_camera",
+            "capture_scene_camera",
+            "capture_multi_view",
             "connect_arm",
             "disconnect_arm",
             "check_ik",
@@ -64,12 +66,15 @@ def test_mcp_full_vlm_workflow_and_vla_recording(tmp_path):
             "emergency_stop",
         }.issubset(tool_names)
 
-        # 1. Inspect fleet & capabilities
+        # 1. Inspect fleet & capabilities (including third-person scene RGB-D camera)
         fleet = _call_json(mcp, "list_arms")
         assert fleet["backend"] == "simulation"
         assert fleet["arms"]["arm4"]["rgb_camera"] is True
         assert fleet["arms"]["arm4"]["depth_supported"] is False
         assert fleet["arms"]["arm3"]["rgb_camera"] is False
+        assert "scene" in fleet["scene_cameras"]
+        assert fleet["scene_cameras"]["scene"]["rgb_available"] is True
+        assert fleet["scene_cameras"]["scene"]["depth_supported"] is True
 
         # 2. Connect arm4 in safe IDLE
         st = _call_json(mcp, "connect_arm", {"arm": "arm4"})
@@ -91,6 +96,43 @@ def test_mcp_full_vlm_workflow_and_vla_recording(tmp_path):
         assert len(res_arm3.content) == 1
         meta3 = json.loads(res_arm3.content[0].text)
         assert meta3["camera_available"] is False
+
+        # 3b. Capture third-person scene RGB-D camera with custom (u, v) depth queries
+        res_scene = _call_raw(
+            mcp,
+            "capture_scene_camera",
+            {
+                "camera": "scene",
+                "include_depth": True,
+                "overlay_grid": True,
+                "sample_points": [[0.5, 0.46], [0.28, 0.65]],
+            },
+        )
+        assert not res_scene.is_error
+        assert len(res_scene.content) == 3
+        meta_scene = json.loads(res_scene.content[0].text)
+        assert meta_scene["camera_available"] is True
+        assert meta_scene["depth_supported"] is True
+        assert meta_scene["images"] == ["scene_rgb", "scene_depth_colormap"]
+        assert meta_scene["depth"]["center_m"] is not None
+        assert len(meta_scene["depth"]["sampled_points"]) == 2
+        assert meta_scene["depth"]["sampled_points"][0]["depth_m"] < 0.85
+        assert len(meta_scene["depth"]["sampled_points"][0]["camera_xyz_m"]) == 3
+        assert res_scene.content[1].mime_type == "image/jpeg"
+        assert res_scene.content[2].mime_type == "image/jpeg"
+
+        # 3c. Capture combined multi-view (wrist RGB + scene RGB + scene depth)
+        res_multi = _call_raw(
+            mcp,
+            "capture_multi_view",
+            {"arm": "arm4", "scene_camera": "scene", "include_depth": True},
+        )
+        assert not res_multi.is_error
+        assert len(res_multi.content) == 4
+        meta_multi = json.loads(res_multi.content[0].text)
+        assert meta_multi["images"] == ["wrist_rgb", "scene_rgb", "scene_depth_colormap"]
+        assert meta_multi["wrist"]["camera_available"] is True
+        assert meta_multi["scene"]["depth_supported"] is True
 
         # 4. Start VLA trajectory recording while VLM operates
         rec_start = _call_json(

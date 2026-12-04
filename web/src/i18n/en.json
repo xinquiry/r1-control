@@ -167,8 +167,15 @@
     "floorGuard": "Table Z-floor guard"
   },
   "view": {
-    "camera": "Wrist Camera",
+    "camera": "Live Camera",
     "virtualWristCam": "Sim Wrist View (Eye-in-Hand)",
+    "tabWrist": "Wrist",
+    "tabScene": "Scene",
+    "tabDepth": "Depth",
+    "tabDual": "Dual",
+    "sceneCamera": "Scene RGB-D Camera",
+    "noSceneCamera": "Scene camera not detected",
+    "depthUnavailable": "Depth stream unavailable",
     "urdf3d": "3D URDF Model",
     "loadingMesh": "Loading URDF + Dex1 meshes...",
     "orbitHint": "Drag to orbit · Scroll to zoom",

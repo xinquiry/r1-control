@@ -5,10 +5,14 @@ import * as THREE from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import type { CameraInfo, TcpState } from "../api/types";
 
+export type CameraViewMode = "wrist" | "scene" | "depth" | "dual";
+
 interface Props {
   armName: string;
   isMock: boolean;
   camera: CameraInfo | undefined;
+  sceneCamera?: CameraInfo | undefined;
+  viewMode?: CameraViewMode;
   tcp: TcpState | null;
   gripperOpening: number;
   dark: boolean;
@@ -162,32 +166,65 @@ function VirtualWristCamera({
   return <div ref={mountRef} className="w-full h-full min-h-[160px]" />;
 }
 
-export function CameraView({ armName, isMock, camera, tcp, gripperOpening, dark }: Props) {
+function MjpegPane({
+  src,
+  alt,
+  badge,
+  available,
+  missingText,
+  streaming,
+  onToggle,
+}: {
+  src: string;
+  alt: string;
+  badge: string;
+  available: boolean;
+  missingText: string;
+  streaming: boolean;
+  onToggle?: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="relative w-full h-full min-h-[160px] bg-black overflow-hidden">
+      {streaming && available ? (
+        <img src={src} alt={alt} className="w-full h-full object-cover block" />
+      ) : (
+        <div className="w-full h-full flex items-center justify-center text-slate-400 text-xs px-3 text-center">
+          {!available ? missingText : t("view.pause")}
+        </div>
+      )}
+
+      <div className="absolute top-2 left-2.5 right-2.5 flex items-center justify-between gap-2">
+        <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-black/60 text-slate-200 backdrop-blur truncate max-w-[70%]">
+          {badge}
+        </span>
+        {onToggle && (
+          <button
+            onClick={onToggle}
+            className="inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-md bg-black/65 hover:bg-black/80 text-white backdrop-blur transition shrink-0"
+          >
+            {streaming ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+            <span>{streaming ? t("view.pause") : t("view.resume")}</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function CameraView({
+  armName,
+  isMock,
+  camera,
+  sceneCamera,
+  viewMode = "wrist",
+  tcp,
+  gripperOpening,
+  dark,
+}: Props) {
   const { t } = useTranslation();
   const [streaming, setStreaming] = useState(true);
   const [streamKey, setStreamKey] = useState(() => Date.now());
-
-  // Simulation mode: show live Eye-in-Hand 3D wrist camera looking through Dex1 fingers
-  if (isMock) {
-    return (
-      <div className="relative w-full h-full min-h-[180px] overflow-hidden">
-        <VirtualWristCamera tcp={tcp} gripperOpening={gripperOpening} dark={dark} />
-        <span className="absolute top-2 left-2.5 text-[11px] px-2 py-0.5 rounded-md bg-white/80 dark:bg-slate-900/80 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 backdrop-blur pointer-events-none">
-          {t("view.virtualWristCam")}
-        </span>
-      </div>
-    );
-  }
-
-  // Real Hardware mode: stream actual V4L2 camera mounted on the arm
-  if (!camera) {
-    return (
-      <div className="w-full h-full min-h-[180px] flex items-center justify-center gap-2 text-slate-500 text-xs">
-        <CameraOff className="w-4 h-4" />
-        <span>{t("view.noCamera")}</span>
-      </div>
-    );
-  }
 
   const toggle = () => {
     setStreaming((prev) => {
@@ -196,32 +233,105 @@ export function CameraView({ armName, isMock, camera, tcp, gripperOpening, dark 
     });
   };
 
-  return (
-    <div className="relative w-full h-full min-h-[180px] bg-black overflow-hidden">
-      {streaming && camera.exists ? (
-        <img
-          src={`/api/cameras/${armName}/stream?t=${streamKey}`}
-          alt={`${armName} wrist camera`}
-          className="w-full h-full object-cover block"
-        />
-      ) : (
-        <div className="w-full h-full flex items-center justify-center text-slate-400 text-xs">
-          {!camera.exists ? t("fleet.portMissing") : t("view.pause")}
+  const renderWrist = (compact = false) => {
+    if (isMock) {
+      return (
+        <div className="relative w-full h-full min-h-[160px] overflow-hidden">
+          <VirtualWristCamera tcp={tcp} gripperOpening={gripperOpening} dark={dark} />
+          <span className="absolute top-2 left-2.5 text-[11px] px-2 py-0.5 rounded-md bg-white/80 dark:bg-slate-900/80 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 backdrop-blur pointer-events-none">
+            {t("view.virtualWristCam")}
+          </span>
         </div>
-      )}
+      );
+    }
+    if (!camera) {
+      return (
+        <div className="w-full h-full min-h-[160px] flex items-center justify-center gap-2 text-slate-500 text-xs">
+          <CameraOff className="w-4 h-4" />
+          <span>{t("view.noCamera")}</span>
+        </div>
+      );
+    }
+    return (
+      <MjpegPane
+        src={`/api/cameras/${armName}/stream?t=${streamKey}`}
+        alt={`${armName} wrist camera`}
+        badge={camera.label.replace(/^usb-/, "").replace(/-video-index0$/, "")}
+        available={camera.exists}
+        missingText={t("fleet.portMissing")}
+        streaming={streaming}
+        onToggle={compact ? undefined : toggle}
+      />
+    );
+  };
 
-      <div className="absolute top-2 left-2.5 right-2.5 flex items-center justify-between gap-2">
-        <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-black/60 text-slate-200 backdrop-blur">
-          {camera.label.replace(/^usb-/, "").replace(/-video-index0$/, "")}
-        </span>
-        <button
-          onClick={toggle}
-          className="inline-flex items-center gap-1 text-[11px] px-2.5 py-1 rounded-md bg-black/65 hover:bg-black/80 text-white backdrop-blur transition"
-        >
-          {streaming ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-          <span>{streaming ? t("view.pause") : t("view.resume")}</span>
-        </button>
+  if (viewMode === "scene") {
+    if (!sceneCamera) {
+      return (
+        <div className="w-full h-full min-h-[180px] flex items-center justify-center gap-2 text-slate-500 text-xs">
+          <CameraOff className="w-4 h-4" />
+          <span>{t("view.noSceneCamera")}</span>
+        </div>
+      );
+    }
+    return (
+      <MjpegPane
+        src={`/api/cameras/${sceneCamera.name}/stream?t=${streamKey}`}
+        alt={`${sceneCamera.label} scene RGB`}
+        badge={`${sceneCamera.label} · RGB`}
+        available={sceneCamera.exists}
+        missingText={sceneCamera.error || t("view.noSceneCamera")}
+        streaming={streaming}
+        onToggle={toggle}
+      />
+    );
+  }
+
+  if (viewMode === "depth") {
+    if (!sceneCamera || !sceneCamera.depth_supported) {
+      return (
+        <div className="w-full h-full min-h-[180px] flex items-center justify-center gap-2 text-slate-500 text-xs">
+          <CameraOff className="w-4 h-4" />
+          <span>{sceneCamera?.depth_error || t("view.depthUnavailable")}</span>
+        </div>
+      );
+    }
+    return (
+      <MjpegPane
+        src={`/api/cameras/${sceneCamera.name}/depth/stream?t=${streamKey}`}
+        alt={`${sceneCamera.label} depth`}
+        badge={`${sceneCamera.label} · Depth (Z16)`}
+        available={Boolean(sceneCamera.depth_exists)}
+        missingText={sceneCamera.depth_error || t("view.depthUnavailable")}
+        streaming={streaming}
+        onToggle={toggle}
+      />
+    );
+  }
+
+  if (viewMode === "dual" && sceneCamera) {
+    const showSceneRgb = sceneCamera.exists;
+    return (
+      <div className="w-full h-full min-h-[180px] grid grid-cols-2 divide-x divide-slate-200 dark:divide-slate-800 bg-black">
+        <div className="min-w-0 h-full">{renderWrist(true)}</div>
+        <div className="min-w-0 h-full">
+          <MjpegPane
+            src={
+              showSceneRgb
+                ? `/api/cameras/${sceneCamera.name}/stream?t=${streamKey}`
+                : `/api/cameras/${sceneCamera.name}/depth/stream?t=${streamKey}`
+            }
+            alt={`${sceneCamera.label} scene`}
+            badge={showSceneRgb ? `${sceneCamera.label} · RGB` : `${sceneCamera.label} · Depth`}
+            available={showSceneRgb ? sceneCamera.exists : Boolean(sceneCamera.depth_exists)}
+            missingText={t("view.noSceneCamera")}
+            streaming={streaming}
+            onToggle={toggle}
+          />
+        </div>
       </div>
-    </div>
-  );
+    );
+  }
+
+  return renderWrist(false);
 }

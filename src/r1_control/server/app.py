@@ -268,6 +268,77 @@ def create_app(manager: ArmManager) -> FastAPI:
             media_type="multipart/x-mixed-replace; boundary=frame",
         )
 
+    @app.get("/api/cameras/{name}/depth/snapshot")
+    async def camera_depth_snapshot(name: str, overlay_grid: bool = False):
+        try:
+            cam = cameras.get(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not cam.depth_exists:
+            raise HTTPException(
+                status_code=404, detail=f"Depth stream not available for camera '{name}'"
+            )
+        jpg = await asyncio.to_thread(
+            cam.get_depth_colormap_frame, 2.5, overlay_grid=overlay_grid
+        )
+        if not jpg:
+            raise HTTPException(
+                status_code=503,
+                detail=cam.info().get("depth_error") or "No depth frame available",
+            )
+        return Response(content=jpg, media_type="image/jpeg")
+
+    @app.get("/api/cameras/{name}/depth/stream")
+    async def camera_depth_stream(name: str):
+        try:
+            cam = cameras.get(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not cam.depth_exists:
+            raise HTTPException(
+                status_code=404, detail=f"Depth stream not available for camera '{name}'"
+            )
+        return StreamingResponse(
+            cam.depth_mjpeg_generator(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+        )
+
+    @app.get("/api/cameras/{name}/depth/summary")
+    async def camera_depth_summary(name: str, points: str | None = None):
+        try:
+            cam = cameras.get(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not cam.depth_exists:
+            raise HTTPException(
+                status_code=404, detail=f"Depth stream not available for camera '{name}'"
+            )
+        parsed_pts: list[tuple[float, float]] | None = None
+        if points:
+            parsed_pts = []
+            for item in points.split(";"):
+                item = item.strip()
+                if not item:
+                    continue
+                parts = item.split(",")
+                if len(parts) != 2:
+                    raise HTTPException(
+                        status_code=422, detail=f"Invalid point '{item}', expected 'u,v'"
+                    )
+                try:
+                    parsed_pts.append((float(parts[0]), float(parts[1])))
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=422, detail=f"Invalid float in point '{item}'"
+                    ) from exc
+        summary = await asyncio.to_thread(cam.get_depth_summary, points=parsed_pts, timeout_s=2.5)
+        if summary is None:
+            raise HTTPException(
+                status_code=503,
+                detail=cam.info().get("depth_error") or "No depth frame available",
+            )
+        return {"name": name, "depth_supported": True, **summary}
+
     @app.get("/api/arms")
     async def list_arms():
         return {
