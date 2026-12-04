@@ -5,6 +5,11 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 
 from r1_control.config import load_config
+from r1_control.gamepad import (
+    _is_ignored_device_name,
+    resolve_axis_indices,
+    resolve_button_indices,
+)
 from r1_control.manager import ArmManager
 from r1_control.server import create_app
 
@@ -135,3 +140,20 @@ def test_pose_persistence_auto_save_and_restore(tmp_path):
         r = client.delete("/api/arms/arm4/poses/ready")
         assert r.status_code == 200
         assert r.json()["saved"] == []
+
+
+def test_linux_gamepad_mapping_shanwan_and_xpad():
+    assert _is_ignored_device_name("mouce-library-fake-mouse") is True
+    assert _is_ignored_device_name("SHANWAN Android Gamepad") is False
+
+    # SHANWAN Android (2563:0526): [ABS_X, ABS_Y, ABS_Z, ABS_RZ, ABS_GAS, ABS_BRAKE, HAT0X, HAT0Y]
+    am_sw = resolve_axis_indices([0, 1, 2, 5, 9, 10, 16, 17])
+    assert am_sw == {"lx": 0, "ly": 1, "rx": 2, "ry": 3, "lt": 5, "rt": 4}
+    bm_sw = resolve_button_indices(
+        [0x130, 0x131, 0x132, 0x133, 0x134, 0x135, 0x136, 0x137, 0x138, 0x139, 0x13A, 0x13B]
+    )
+    assert bm_sw == {"a": 0, "b": 1, "x": 3, "lb": 6, "rb": 7, "start": 11}
+
+    # Xbox 360 xpad (045e:028e): [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, HAT0X, HAT0Y]
+    am_xb = resolve_axis_indices([0, 1, 2, 3, 4, 5, 16, 17])
+    assert am_xb == {"lx": 0, "ly": 1, "rx": 3, "ry": 4, "lt": 2, "rt": 5}

@@ -1,8 +1,11 @@
-"""Host-side Linux joystick (/dev/input/js0) reader for ThinkPad-attached gamepads.
+"""Host-side Linux joystick (/dev/input/js*) reader for ThinkPad-attached gamepads.
 
-Uses the standard Linux kernel joystick API (<linux/joystick.h>, 8-byte events),
-requiring zero external dependencies and natively supporting Xbox 360 / SHANWAN
-(0x045e:0x028e via kernel xpad driver), DualShock/DualSense, and Switch Pro pads.
+Uses the standard Linux kernel joystick API (<linux/joystick.h>, 8-byte events)
+plus kernel semantic axis/button maps (JSIOCGAXMAP / JSIOCGBTNMAP), requiring
+zero external dependencies while automatically:
+- Skipping non-gamepad devices (e.g. virtual mice like `mouce-library-fake-mouse`)
+- Supporting Xbox 360 / xpad (0x045e:0x028e), SHANWAN Android/HID (0x2563:0x0526),
+  DualShock/DualSense, and Switch Pro controllers with identical logical controls.
 """
 
 from __future__ import annotations
@@ -22,7 +25,43 @@ from .manager import ArmManager
 JS_EVENT_BUTTON = 0x01
 JS_EVENT_AXIS = 0x02
 JS_EVENT_INIT = 0x80
+
+JSIOCGAXES = 0x80016A11
+JSIOCGBUTTONS = 0x80016A12
 JSIOCGNAME_128 = 0x80806A13  # _IOC(_IOC_READ, 'j', 0x13, 128)
+JSIOCGAXMAP = 0x80406A32  # _IOR('j', 0x32, __u8[ABS_CNT=64])
+JSIOCGBTNMAP = 0x84006A34  # _IOR('j', 0x34, __u16[512])
+
+# Standard <linux/input-event-codes.h> ABS_* axis codes
+ABS_X = 0x00
+ABS_Y = 0x01
+ABS_Z = 0x02
+ABS_RX = 0x03
+ABS_RY = 0x04
+ABS_RZ = 0x05
+ABS_GAS = 0x09
+ABS_BRAKE = 0x0A
+
+# Standard <linux/input-event-codes.h> BTN_* button codes
+BTN_A = 0x130  # BTN_SOUTH
+BTN_B = 0x131  # BTN_EAST
+BTN_X = 0x133  # BTN_NORTH
+BTN_TL = 0x136  # LB
+BTN_TR = 0x137  # RB
+BTN_START = 0x13B  # Start
+
+IGNORED_NAME_TOKENS = (
+    "mouse",
+    "mouce",
+    "keyboard",
+    "touchpad",
+    "trackpoint",
+    "accel",
+    "gyro",
+    "lid",
+    "power button",
+    "video bus",
+)
 
 DEADZONE = 0.12
 
@@ -35,12 +74,139 @@ def apply_deadzone(value: float, dz: float = DEADZONE) -> float:
     return (1.0 if value >= 0 else -1.0) * scaled * scaled
 
 
-class HostGamepadService:
-    """Background reader for Linux /dev/input/js0 that drives a bound ArmController."""
+def _is_ignored_device_name(name: str) -> bool:
+    low = name.lower()
+    return any(tok in low for tok in IGNORED_NAME_TOKENS)
 
-    def __init__(self, manager: ArmManager, device: str = "/dev/input/js0") -> None:
+
+def _read_js_metadata(fd: int, fallback_name: str) -> tuple[str, list[int], list[int]]:
+    buf = bytearray(128)
+    try:
+        fcntl.ioctl(fd, JSIOCGNAME_128, buf)
+        name = buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip() or fallback_name
+    except OSError:
+        name = fallback_name
+
+    n_axes = 0
+    n_btns = 0
+    try:
+        b = bytearray(1)
+        fcntl.ioctl(fd, JSIOCGAXES, b)
+        n_axes = b[0]
+    except OSError:
+        pass
+    try:
+        b = bytearray(1)
+        fcntl.ioctl(fd, JSIOCGBUTTONS, b)
+        n_btns = b[0]
+    except OSError:
+        pass
+
+    axmap: list[int] = []
+    if n_axes > 0:
+        try:
+            raw_ax = bytearray(64)
+            fcntl.ioctl(fd, JSIOCGAXMAP, raw_ax)
+            axmap = list(raw_ax[: min(n_axes, 64)])
+        except OSError:
+            axmap = []
+
+    btnmap: list[int] = []
+    if n_btns > 0:
+        try:
+            raw_btn = bytearray(1024)
+            fcntl.ioctl(fd, JSIOCGBTNMAP, raw_btn)
+            cnt = min(n_btns, 512)
+            btnmap = list(struct.unpack("<" + "H" * cnt, raw_btn[: cnt * 2]))
+        except OSError:
+            btnmap = []
+
+    return name, axmap, btnmap
+
+
+def resolve_axis_indices(axmap: list[int]) -> dict[str, int | None]:
+    """Map semantic gamepad axes (lx, ly, rx, ry, lt, rt) from kernel ABS_* map."""
+    if not axmap:
+        # Classic Linux xpad fallback
+        return {"lx": 0, "ly": 1, "lt": 2, "rx": 3, "ry": 4, "rt": 5}
+
+    code_to_idx = {code: idx for idx, code in enumerate(axmap)}
+    lx = code_to_idx.get(ABS_X, 0)
+    ly = code_to_idx.get(ABS_Y, 1)
+
+    # Right stick: Xbox xpad uses ABS_RX/ABS_RY; HID/Android gamepads use ABS_Z/ABS_RZ.
+    if ABS_RX in code_to_idx or ABS_RY in code_to_idx:
+        rx = code_to_idx.get(ABS_RX)
+        ry = code_to_idx.get(ABS_RY)
+        lt = code_to_idx.get(ABS_BRAKE, code_to_idx.get(ABS_Z))
+        rt = code_to_idx.get(ABS_GAS, code_to_idx.get(ABS_RZ))
+    else:
+        rx = code_to_idx.get(ABS_Z)
+        ry = code_to_idx.get(ABS_RZ)
+        lt = code_to_idx.get(ABS_BRAKE)
+        rt = code_to_idx.get(ABS_GAS)
+
+    return {"lx": lx, "ly": ly, "rx": rx, "ry": ry, "lt": lt, "rt": rt}
+
+
+def resolve_button_indices(btnmap: list[int]) -> dict[str, int | None]:
+    """Map semantic gamepad buttons (a, b, x, lb, rb, start) from kernel BTN_* map."""
+    if not btnmap:
+        # Classic Linux xpad fallback
+        return {"a": 0, "b": 1, "x": 2, "lb": 4, "rb": 5, "start": 7}
+
+    code_to_idx = {code: idx for idx, code in enumerate(btnmap)}
+    return {
+        "a": code_to_idx.get(BTN_A, 0),
+        "b": code_to_idx.get(BTN_B, 1),
+        "x": code_to_idx.get(BTN_X, 2),
+        "lb": code_to_idx.get(BTN_TL, 4),
+        "rb": code_to_idx.get(BTN_TR, 5),
+        "start": code_to_idx.get(BTN_START, 7),
+    }
+
+
+def find_gamepad_device(preferred: str | None = None) -> str | None:
+    """Auto-discover a real Linux /dev/input/js* gamepad, skipping virtual mice/sensors."""
+    candidates: list[Path] = []
+    if preferred:
+        p = Path(preferred)
+        if p.exists():
+            candidates.append(p)
+    dev_dir = Path("/dev/input")
+    if dev_dir.is_dir():
+        for p in sorted(dev_dir.glob("js*")):
+            if p not in candidates:
+                candidates.append(p)
+
+    for path in candidates:
+        fd = -1
+        try:
+            fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK)
+            name, axmap, btnmap = _read_js_metadata(fd, path.name)
+            if _is_ignored_device_name(name):
+                continue
+            if len(axmap) < 2 or len(btnmap) < 4:
+                continue
+            return str(path)
+        except OSError:
+            continue
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return None
+
+
+class HostGamepadService:
+    """Background reader for Linux /dev/input/js* that drives a bound ArmController."""
+
+    def __init__(self, manager: ArmManager, device: str | None = None) -> None:
         self.manager = manager
-        self.device = device
+        self._preferred_device = device
+        self.device = device or "/dev/input/js0"
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
@@ -51,6 +217,8 @@ class HostGamepadService:
         self._require_deadman = True
         self._axes: dict[int, float] = {}
         self._buttons: dict[int, bool] = {}
+        self._axis_map: dict[str, int | None] = resolve_axis_indices([])
+        self._btn_map: dict[str, int | None] = resolve_button_indices([])
         self._output_twist = [0.0] * 6
         self._was_moving = False
 
@@ -101,16 +269,25 @@ class HostGamepadService:
         self._was_moving = False
         self._output_twist = [0.0] * 6
 
+    def _read_logical_locked(self) -> tuple[float, float, float, float, float, float, bool, bool]:
+        am = self._axis_map
+        bm = self._btn_map
+        lx = self._axes.get(am["lx"], 0.0) if am["lx"] is not None else 0.0
+        ly = self._axes.get(am["ly"], 0.0) if am["ly"] is not None else 0.0
+        rx = self._axes.get(am["rx"], 0.0) if am["rx"] is not None else 0.0
+        ry = self._axes.get(am["ry"], 0.0) if am["ry"] is not None else 0.0
+        lt_raw = self._axes.get(am["lt"], -1.0) if am["lt"] is not None else -1.0
+        rt_raw = self._axes.get(am["rt"], -1.0) if am["rt"] is not None else -1.0
+        lt = max(0.0, min(1.0, (lt_raw + 1.0) * 0.5))
+        rt = max(0.0, min(1.0, (rt_raw + 1.0) * 0.5))
+        lb = bool(self._buttons.get(bm["lb"], False)) if bm["lb"] is not None else False
+        rb = bool(self._buttons.get(bm["rb"], False)) if bm["rb"] is not None else False
+        return lx, ly, rx, ry, lt, rt, lb, rb
+
     def state_dict(self) -> dict:
         with self._lock:
-            # Linux xpad mapping for Xbox 360 / SHANWAN:
-            # axes: 0=LX, 1=LY, 2=LT(-1..1), 3=RX, 4=RY, 5=RT(-1..1)
-            lx = self._axes.get(0, 0.0)
-            ly = self._axes.get(1, 0.0)
-            lt = max(0.0, min(1.0, (self._axes.get(2, -1.0) + 1.0) * 0.5))
-            rx = self._axes.get(3, 0.0)
-            ry = self._axes.get(4, 0.0)
-            rt = max(0.0, min(1.0, (self._axes.get(5, -1.0) + 1.0) * 0.5))
+            lx, ly, rx, ry, lt, rt, lb, rb = self._read_logical_locked()
+            n_raw = max(6, (max(self._axes.keys()) + 1) if self._axes else 6)
             return {
                 "supported": sys.platform.startswith("linux"),
                 "device": self.device,
@@ -124,32 +301,34 @@ class HostGamepadService:
                 "ry": round(ry, 3),
                 "lt": round(lt, 3),
                 "rt": round(rt, 3),
-                "lb": bool(self._buttons.get(4, False)),
-                "rb": bool(self._buttons.get(5, False)),
+                "lb": lb,
+                "rb": rb,
                 "active_buttons": sorted(idx for idx, v in self._buttons.items() if v),
-                "raw_axes": [round(self._axes.get(i, 0.0), 2) for i in range(6)],
+                "raw_axes": [round(self._axes.get(i, 0.0), 2) for i in range(n_raw)],
                 "output_twist": [round(v, 3) for v in self._output_twist],
             }
 
     def _run(self) -> None:
         while not self._stop_evt.is_set():
-            if not Path(self.device).exists():
+            dev_path = find_gamepad_device(self._preferred_device)
+            if dev_path is None:
                 time.sleep(0.5)
                 continue
 
             fd = -1
             try:
-                fd = os.open(self.device, os.O_RDONLY | os.O_NONBLOCK)
-                buf = bytearray(128)
-                try:
-                    fcntl.ioctl(fd, JSIOCGNAME_128, buf)
-                    name = buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
-                except OSError:
-                    name = Path(self.device).name
+                fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+                name, axmap, btnmap = _read_js_metadata(fd, Path(dev_path).name)
+                if _is_ignored_device_name(name):
+                    time.sleep(0.5)
+                    continue
 
                 with self._lock:
+                    self.device = dev_path
                     self._connected = True
                     self._name = name
+                    self._axis_map = resolve_axis_indices(axmap)
+                    self._btn_map = resolve_button_indices(btnmap)
                     self._axes.clear()
                     self._buttons.clear()
 
@@ -199,28 +378,30 @@ class HostGamepadService:
                     self._buttons.clear()
 
     def _on_button_press(self, btn: int) -> None:
-        # B (1) or Start (7) -> global E-STOP
-        if btn in (1, 7):
+        with self._lock:
+            bm = dict(self._btn_map)
+            arm_name = self._bound_arm
+
+        # B or Start -> global E-STOP
+        if btn in (bm.get("b"), bm.get("start")):
             with self._lock:
                 self._was_moving = False
                 self._output_twist = [0.0] * 6
             self.manager.estop_all("Host Gamepad E-STOP")
             return
 
-        with self._lock:
-            arm_name = self._bound_arm
         if not arm_name or arm_name not in self.manager.arms:
             return
         ctrl = self.manager.arms[arm_name]
         if not ctrl.is_connected:
             return
-        # A (0) -> Open gripper, X (2) -> Close gripper
-        if btn == 0:
+        # A -> Open gripper, X -> Close gripper
+        if btn == bm.get("a"):
             try:
                 ctrl.set_gripper_opening(1.0)
             except Exception:
                 pass
-        elif btn == 2:
+        elif btn == bm.get("x"):
             try:
                 ctrl.set_gripper_opening(0.0)
             except Exception:
@@ -230,14 +411,11 @@ class HostGamepadService:
         with self._lock:
             arm_name = self._bound_arm
             require_deadman = self._require_deadman
-            lx = apply_deadzone(self._axes.get(0, 0.0))
-            ly = apply_deadzone(self._axes.get(1, 0.0))
-            lt = max(0.0, min(1.0, (self._axes.get(2, -1.0) + 1.0) * 0.5))
-            rx = apply_deadzone(self._axes.get(3, 0.0))
-            ry = apply_deadzone(self._axes.get(4, 0.0))
-            rt = max(0.0, min(1.0, (self._axes.get(5, -1.0) + 1.0) * 0.5))
-            lb = bool(self._buttons.get(4, False))
-            rb = bool(self._buttons.get(5, False))
+            lx_raw, ly_raw, rx_raw, ry_raw, lt, rt, lb, rb = self._read_logical_locked()
+            lx = apply_deadzone(lx_raw)
+            ly = apply_deadzone(ly_raw)
+            rx = apply_deadzone(rx_raw)
+            ry = apply_deadzone(ry_raw)
 
         enabled = (not require_deadman) or lb
         v_lin = 0.18
