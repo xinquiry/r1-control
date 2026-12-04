@@ -14,7 +14,7 @@ from pathlib import Path
 @dataclass(slots=True)
 class SavedPose:
     name: str
-    kind: str  # "last" | "park" | "custom"
+    kind: str  # "last" | "custom"
     q_rad: list[float]
     tcp_xyz_m: list[float] | None = None
     gripper_opening: float | None = None
@@ -52,7 +52,7 @@ class SavedPose:
 
 
 class PoseStore:
-    """Persists per-arm `last`, `park`, and named custom poses to a local JSON file."""
+    """Persists per-arm `last` and named custom poses to a local JSON file."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -80,10 +80,10 @@ class PoseStore:
     def _arm_bucket_locked(self, arm_name: str) -> dict:
         bucket = self._data.get(arm_name)
         if not isinstance(bucket, dict):
-            bucket = {"last": None, "park": None, "saved": {}}
+            bucket = {"last": None, "saved": {}}
             self._data[arm_name] = bucket
         bucket.setdefault("last", None)
-        bucket.setdefault("park", None)
+        bucket.pop("park", None)
         if not isinstance(bucket.get("saved"), dict):
             bucket["saved"] = {}
         return bucket
@@ -98,7 +98,6 @@ class PoseStore:
             )
             return {
                 "last": bucket["last"],
-                "park": bucket["park"],
                 "saved": saved_list,
             }
 
@@ -114,13 +113,13 @@ class PoseStore:
     ) -> dict:
         if len(q_rad) != 7:
             raise ValueError("q_rad must have 7 values")
-        if kind not in ("last", "park", "custom"):
+        if kind not in ("last", "custom"):
             raise ValueError(f"Invalid pose kind '{kind}'")
 
         clean_name = (name or "").strip()
         if kind == "custom" and not clean_name:
             raise ValueError("Custom pose requires a non-empty name")
-        if kind == "custom" and clean_name.lower() in ("last", "park", "home"):
+        if kind == "custom" and clean_name.lower() in ("last", "home"):
             raise ValueError(f"Pose name '{clean_name}' is reserved")
         if kind != "custom":
             clean_name = kind
@@ -138,8 +137,6 @@ class PoseStore:
             bucket = self._arm_bucket_locked(arm_name)
             if kind == "last":
                 bucket["last"] = payload
-            elif kind == "park":
-                bucket["park"] = payload
             else:
                 bucket["saved"][clean_name] = payload
             self._save_locked()
@@ -148,13 +145,7 @@ class PoseStore:
     def get_pose(self, arm_name: str, target: str) -> SavedPose | None:
         with self._lock:
             bucket = self._arm_bucket_locked(arm_name)
-            raw = None
-            if target == "last":
-                raw = bucket.get("last")
-            elif target == "park":
-                raw = bucket.get("park")
-            else:
-                raw = bucket["saved"].get(target)
+            raw = bucket.get("last") if target == "last" else bucket["saved"].get(target)
             if not raw:
                 return None
             return SavedPose.from_dict(raw)
@@ -164,8 +155,6 @@ class PoseStore:
             bucket = self._arm_bucket_locked(arm_name)
             if target == "last":
                 bucket["last"] = None
-            elif target == "park":
-                bucket["park"] = None
             else:
                 if target not in bucket["saved"]:
                     raise KeyError(f"Saved pose '{target}' not found for {arm_name}")

@@ -25,7 +25,7 @@ export async function deleteApi<T = unknown>(path: string): Promise<T> {
 
 export async function fetchPoses(armName: string): Promise<ArmPoseBook> {
   const res = await fetch(`/api/arms/${armName}/poses`);
-  if (!res.ok) return { last: null, park: null, saved: [] };
+  if (!res.ok) return { last: null, saved: [] };
   return (await res.json()) as ArmPoseBook;
 }
 

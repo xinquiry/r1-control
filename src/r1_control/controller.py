@@ -397,9 +397,13 @@ class ArmController:
             self.set_gripper_opening(gripper_opening)
         return self.state_dict()
 
-    def go_home(self) -> dict:
-        """Smoothly move in joint space back to the self-supported +X-aligned home posture."""
-        return self.move_to_joint_pose(self._home_q)
+    def go_home(self, *, settle_and_disconnect: bool = False) -> dict:
+        """Smoothly move in joint space back to the self-supported home posture."""
+        return self.move_to_joint_pose(
+            self._home_q,
+            settle_after=settle_and_disconnect,
+            disconnect_after=settle_and_disconnect,
+        )
 
     def estop(self, reason: str = "Emergency stop requested") -> dict:
         with self._lock:

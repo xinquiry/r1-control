@@ -1,4 +1,4 @@
-import { BookmarkPlus, History, MapPin, Play, PowerOff, Trash2 } from "lucide-react";
+import { BookmarkPlus, History, Home, Play, PowerOff, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { deleteApi, fetchPoses, postApi } from "../api/client";
@@ -31,7 +31,7 @@ function formatTime(ts: number): string {
 
 export function PoseCard({ arm, isMock, onNotify }: Props) {
   const { t } = useTranslation();
-  const [book, setBook] = useState<ArmPoseBook>({ last: null, park: null, saved: [] });
+  const [book, setBook] = useState<ArmPoseBook>({ last: null, saved: [] });
   const [newName, setNewName] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -67,12 +67,12 @@ export function PoseCard({ arm, isMock, onNotify }: Props) {
     try {
       await postApi(`/api/arms/${arm.name}/poses/restore`, {
         target,
-        restore_gripper: true,
+        restore_gripper: target !== "home",
         settle_and_disconnect: settleAndDisconnect,
       });
       onNotify(
         settleAndDisconnect
-          ? t("poses.parkingAndDisconnecting")
+          ? t("poses.homingAndDisconnecting")
           : t("poses.restoring", { name: label })
       );
     } catch (err) {
@@ -88,27 +88,11 @@ export function PoseCard({ arm, isMock, onNotify }: Props) {
     setBusy(true);
     try {
       const updated = await postApi<ArmPoseBook>(`/api/arms/${arm.name}/poses`, {
-        kind: "custom",
         name: trimmed,
       });
       setBook(updated);
       setNewName("");
       onNotify(t("poses.savedOk", { name: trimmed }));
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSavePark = async () => {
-    setBusy(true);
-    try {
-      const updated = await postApi<ArmPoseBook>(`/api/arms/${arm.name}/poses`, {
-        kind: "park",
-      });
-      setBook(updated);
-      onNotify(t("poses.parkSaved"));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err));
     } finally {
@@ -134,9 +118,8 @@ export function PoseCard({ arm, isMock, onNotify }: Props) {
 
   return (
     <div className="space-y-3 text-xs">
-      {/* Quick Built-in Slots: Last Pose & Park Pose */}
+      {/* Two Built-in Slots: Last Disconnected Pose & Home (Self-Supported Safe Rest) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        {/* Auto-saved Last Pose */}
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-2.5 flex flex-col justify-between gap-2">
           <div className="flex items-center justify-between gap-1">
             <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
@@ -162,31 +145,23 @@ export function PoseCard({ arm, isMock, onNotify }: Props) {
           </button>
         </div>
 
-        {/* Park Pose + Park & Soft-Land Disconnect */}
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 p-2.5 flex flex-col justify-between gap-2">
           <div className="flex items-center justify-between gap-1">
             <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
-              <MapPin className="w-3.5 h-3.5 text-amber-500" />
-              {t("poses.parkPose")}
+              <Home className="w-3.5 h-3.5 text-amber-500" />
+              {t("poses.homeRest")}
             </span>
-            <button
-              disabled={!canAct}
-              onClick={handleSavePark}
-              className="text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline disabled:opacity-35"
-            >
-              {t("poses.setCurrentAsPark")}
-            </button>
           </div>
-          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
-            {book.park ? formatTcp(book.park) : t("poses.noParkPose")}
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+            {t("poses.homeRestDesc")}
           </div>
           <button
-            disabled={!canAct || !book.park}
-            onClick={() => handleRestore("park", t("poses.parkPose"), true)}
+            disabled={!canAct}
+            onClick={() => handleRestore("home", t("arm.home"), true)}
             className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-700 dark:text-amber-300 font-semibold transition disabled:opacity-35"
           >
             <PowerOff className="w-3 h-3" />
-            <span>{t("poses.parkAndDisconnect")}</span>
+            <span>{t("poses.homeAndDisconnect")}</span>
           </button>
         </div>
       </div>

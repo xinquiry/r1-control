@@ -103,15 +103,11 @@ def test_pose_persistence_auto_save_and_restore(tmp_path):
         assert client.post("/api/arms/arm4/connect").status_code == 200
         assert client.post("/api/arms/arm4/mode", json={"mode": "hold"}).status_code == 200
 
-        # Save a custom pose and a park pose
-        r = client.post("/api/arms/arm4/poses", json={"kind": "custom", "name": "ready"})
+        # Save a custom pose
+        r = client.post("/api/arms/arm4/poses", json={"name": "ready"})
         assert r.status_code == 200
         assert len(r.json()["saved"]) == 1
         assert r.json()["saved"][0]["name"] == "ready"
-
-        r = client.post("/api/arms/arm4/poses", json={"kind": "park"})
-        assert r.status_code == 200
-        assert r.json()["park"] is not None
 
         # Graceful disconnect from HOLD auto-saves `last` pose and completes settling
         r = client.post("/api/arms/arm4/disconnect")
@@ -122,9 +118,16 @@ def test_pose_persistence_auto_save_and_restore(tmp_path):
         assert book["last"] is not None
         assert len(book["last"]["q_rad"]) == 7
 
-        # Reconnect and restore `last` pose
+        # Reconnect and restore `last` pose, plus return home with settle_and_disconnect
         assert client.post("/api/arms/arm4/connect").status_code == 200
         r = client.post("/api/arms/arm4/poses/restore", json={"target": "last"})
+        assert r.status_code == 200
+        assert r.json()["mode"] == "joint"
+
+        r = client.post(
+            "/api/arms/arm4/poses/restore",
+            json={"target": "home", "settle_and_disconnect": True},
+        )
         assert r.status_code == 200
         assert r.json()["mode"] == "joint"
 

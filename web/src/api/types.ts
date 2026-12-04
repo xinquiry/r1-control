@@ -124,7 +124,7 @@ export interface HostGamepadState {
 
 export interface SavedPose {
   name: string;
-  kind: "last" | "park" | "custom";
+  kind: "last" | "custom";
   q_rad: number[];
   tcp_xyz_m: [number, number, number] | null;
   gripper_opening: number | null;
@@ -133,6 +133,5 @@ export interface SavedPose {
 
 export interface ArmPoseBook {
   last: SavedPose | null;
-  park: SavedPose | null;
   saved: SavedPose[];
 }

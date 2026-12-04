@@ -65,8 +65,7 @@ class ModeRequest(BaseModel):
 
 
 class SavePoseRequest(BaseModel):
-    kind: Literal["custom", "park"] = "custom"
-    name: str | None = None
+    name: str = Field(..., min_length=1)
 
 
 class RestorePoseRequest(BaseModel):
@@ -288,7 +287,7 @@ def create_app(manager: ArmManager) -> FastAPI:
         try:
             return poses.save_pose(
                 name,
-                kind=req.kind,
+                kind="custom",
                 name=req.name,
                 q_rad=snap["q_rad"],
                 tcp_xyz_m=snap["tcp_xyz_m"],
@@ -308,13 +307,19 @@ def create_app(manager: ArmManager) -> FastAPI:
     @app.post("/api/arms/{name}/poses/restore")
     async def restore_pose(name: str, req: RestorePoseRequest):
         ctrl = _get_arm_or_404(manager, name)
+        if req.target == "home":
+            if req.settle_and_disconnect:
+                _auto_save_last(ctrl)
+            try:
+                return ctrl.go_home(settle_and_disconnect=req.settle_and_disconnect)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         pose = poses.get_pose(name, req.target)
         if pose is None:
             raise HTTPException(
                 status_code=404, detail=f"{name}: saved pose '{req.target}' not found"
             )
-        if req.settle_and_disconnect and req.target == "park":
-            _auto_save_last(ctrl)
         try:
             return ctrl.move_to_joint_pose(
                 pose.q_rad,
