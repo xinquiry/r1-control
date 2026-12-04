@@ -20,6 +20,7 @@ from ..config import repo_root
 from ..controller import ControlMode
 from ..gamepad import HostGamepadService
 from ..manager import ArmManager
+from ..poses import PoseStore
 
 WEB_DIST_DIR = repo_root() / "web" / "dist"
 
@@ -60,7 +61,18 @@ def _load_stl_from_tar(tar_path_str: str, side: str, link: str) -> bytes | None:
 
 
 class ModeRequest(BaseModel):
-    mode: Literal["idle", "hold", "joint", "cartesian", "guide"]
+    mode: Literal["idle", "hold", "joint", "cartesian", "guide", "settling"]
+
+
+class SavePoseRequest(BaseModel):
+    kind: Literal["custom", "park"] = "custom"
+    name: str | None = None
+
+
+class RestorePoseRequest(BaseModel):
+    target: str
+    restore_gripper: bool = True
+    settle_and_disconnect: bool = False
 
 
 class JointTargetRequest(BaseModel):
@@ -114,6 +126,18 @@ def _resolve_rpy_rad(req: CartesianTargetRequest) -> list[float] | None:
 def create_app(manager: ArmManager) -> FastAPI:
     cameras = CameraManager(manager.config, mock=manager.mock)
     host_gamepad = HostGamepadService(manager)
+    poses = PoseStore(manager.config.poses_file)
+
+    def _auto_save_last(ctrl) -> None:
+        snap = ctrl.current_pose_snapshot()
+        if snap and snap["is_active_foc"]:
+            poses.save_pose(
+                ctrl.name,
+                kind="last",
+                q_rad=snap["q_rad"],
+                tcp_xyz_m=snap["tcp_xyz_m"],
+                gripper_opening=snap["gripper_opening"],
+            )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -123,7 +147,10 @@ def create_app(manager: ArmManager) -> FastAPI:
         finally:
             host_gamepad.stop()
             cameras.close_all()
-            manager.close_all()
+            for ctrl in manager.arms.values():
+                if ctrl.is_connected:
+                    _auto_save_last(ctrl)
+            manager.close_all(graceful=True)
 
     app = FastAPI(title="R1-7A Control Server", version="0.2.0", lifespan=lifespan)
 
@@ -218,6 +245,9 @@ def create_app(manager: ArmManager) -> FastAPI:
         target_mock = req.mode == "sim"
         try:
             host_gamepad.configure(unbind=True)
+            for ctrl in manager.arms.values():
+                if ctrl.is_connected:
+                    _auto_save_last(ctrl)
             arms_state = await asyncio.to_thread(manager.set_mock, target_mock)
             cameras.set_mock(target_mock)
             return {
@@ -240,8 +270,60 @@ def create_app(manager: ArmManager) -> FastAPI:
     @app.post("/api/arms/{name}/disconnect")
     async def disconnect_arm(name: str):
         ctrl = _get_arm_or_404(manager, name)
+        _auto_save_last(ctrl)
         await asyncio.to_thread(ctrl.disconnect)
         return ctrl.state_dict()
+
+    @app.get("/api/arms/{name}/poses")
+    async def list_poses(name: str):
+        _get_arm_or_404(manager, name)
+        return poses.list_poses(name)
+
+    @app.post("/api/arms/{name}/poses")
+    async def save_pose(name: str, req: SavePoseRequest):
+        ctrl = _get_arm_or_404(manager, name)
+        snap = ctrl.current_pose_snapshot()
+        if not ctrl.is_connected or snap is None:
+            raise HTTPException(status_code=400, detail=f"{name}: connect arm before saving pose")
+        try:
+            return poses.save_pose(
+                name,
+                kind=req.kind,
+                name=req.name,
+                q_rad=snap["q_rad"],
+                tcp_xyz_m=snap["tcp_xyz_m"],
+                gripper_opening=snap["gripper_opening"],
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/arms/{name}/poses/{target}")
+    async def delete_pose(name: str, target: str):
+        _get_arm_or_404(manager, name)
+        try:
+            return poses.delete_pose(name, target)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/arms/{name}/poses/restore")
+    async def restore_pose(name: str, req: RestorePoseRequest):
+        ctrl = _get_arm_or_404(manager, name)
+        pose = poses.get_pose(name, req.target)
+        if pose is None:
+            raise HTTPException(
+                status_code=404, detail=f"{name}: saved pose '{req.target}' not found"
+            )
+        if req.settle_and_disconnect and req.target == "park":
+            _auto_save_last(ctrl)
+        try:
+            return ctrl.move_to_joint_pose(
+                pose.q_rad,
+                gripper_opening=pose.gripper_opening if req.restore_gripper else None,
+                settle_after=req.settle_and_disconnect,
+                disconnect_after=req.settle_and_disconnect,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/arms/{name}/mode")
     async def set_mode(name: str, req: ModeRequest):

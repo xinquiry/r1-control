@@ -5,6 +5,7 @@ export type ControlMode =
   | "joint"
   | "cartesian"
   | "guide"
+  | "settling"
   | "fault";
 
 export interface JointTelemetry {
@@ -76,6 +77,8 @@ export interface ArmState {
   mock: boolean;
   connected: boolean;
   mode: ControlMode;
+  settling_progress?: number | null;
+  motion_active?: boolean;
   fault: string | null;
   speed_scale: number;
   gravity_comp: boolean;
@@ -117,4 +120,19 @@ export interface HostGamepadState {
   active_buttons: number[];
   raw_axes: number[];
   output_twist: number[];
+}
+
+export interface SavedPose {
+  name: string;
+  kind: "last" | "park" | "custom";
+  q_rad: number[];
+  tcp_xyz_m: [number, number, number] | null;
+  gripper_opening: number | null;
+  updated_at: number;
+}
+
+export interface ArmPoseBook {
+  last: SavedPose | null;
+  park: SavedPose | null;
+  saved: SavedPose[];
 }

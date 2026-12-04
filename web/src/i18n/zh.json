@@ -46,6 +46,7 @@
       "cartesian": "笛卡尔遥操",
       "guide": "手动拖动",
       "joint": "关节微调",
+      "settling": "缓降稳定中",
       "fault": "故障",
       "disconnected": "未连接"
     },
@@ -54,8 +55,29 @@
       "hold": "FOC 原地保持当前姿态。",
       "cartesian": "Pinocchio + Pink 实时逆解已激活，可使用键盘或手柄控制末端空间位姿。",
       "guide": "低阻尼重力补偿手动拖动模式，请扶稳机械臂后再操作。",
-      "joint": "通过关节面板滑块逐轴平滑调整 7 个关节角度。"
+      "joint": "通过关节面板滑块逐轴平滑调整 7 个关节角度。",
+      "settling": "正在阻尼缓降并平滑卸载重力补偿，待机械臂静止稳定后自动安全断连（按空格可立即急停）。"
     }
+  },
+  "poses": {
+    "title": "位姿记忆与恢复",
+    "lastPose": "上次断连位姿",
+    "noLastPose": "尚无断连记录（正常断连前自动保存）",
+    "restoreLast": "恢复上次位置",
+    "parkPose": "安全停靠位",
+    "noParkPose": "尚未设定停靠位",
+    "setCurrentAsPark": "设为当前位",
+    "parkSaved": "已将当前姿态设为安全停靠位",
+    "parkAndDisconnect": "停靠并缓降断连",
+    "parkingAndDisconnecting": "正在平滑前往停靠位，到达后将自动阻尼缓降断连...",
+    "namePlaceholder": "输入位姿名称（如：工作位、抓取位）",
+    "saveCurrent": "保存位姿",
+    "savedOk": "已保存位姿「{{name}}」",
+    "go": "恢复",
+    "delete": "删除位姿",
+    "restoring": "正在以 7 轴同步 S 曲线平滑恢复至「{{name}}」...",
+    "emptyHint": "可保存常用工作位姿，重连后一键平滑恢复",
+    "realRestoreConfirm": "真机即将以 S 曲线平滑运动至「{{name}}」。请先核对 3D 模型与真机物理姿态一致，且周围无障碍物。确认执行？"
   },
   "teleop": {
     "title": "遥操控制",

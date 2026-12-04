@@ -11,6 +11,14 @@ defaults:
   arm_kd: [1.5, 1.5, 1.5, 1.5, 1.0, 1.0, 0.8]
   # Lighter damping in GUIDE (hand-guidance) mode so the arm feels smooth to move.
   guide_kd: [0.35, 0.35, 0.30, 0.30, 0.20, 0.20, 0.15]
+  # Viscous-damped soft-landing parameters when disconnecting from an active FOC mode.
+  settle_kd: [3.0, 3.5, 2.5, 3.0, 1.5, 1.0, 0.8]
+  settle_kp_ramp_s: 0.4
+  settle_gravity_fade_s: 2.8
+  settle_vel_threshold_rad_s: 0.04
+  settle_hold_s: 0.5
+  settle_timeout_s: 6.0
+  soft_start_s: 0.5
   # Motion & safety limits (aligned with official demo_arm_motion: max_track_err=0.6 rad).
   max_joint_speed_rad_s: 1.5
   max_tracking_error_rad: 0.6

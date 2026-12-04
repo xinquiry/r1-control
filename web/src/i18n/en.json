@@ -46,6 +46,7 @@
       "cartesian": "CARTESIAN",
       "guide": "GUIDE",
       "joint": "JOINT",
+      "settling": "SETTLING",
       "fault": "FAULT",
       "disconnected": "OFFLINE"
     },
@@ -54,8 +55,29 @@
       "hold": "Active FOC holding at the current joint pose.",
       "cartesian": "Pinocchio + Pink real-time IK active. Drive the end-effector via Keyboard or Gamepad.",
       "guide": "Low-damping gravity-compensated hand guidance. Support the arm while guiding.",
-      "joint": "Use the joint panel sliders to smoothly command individual joints."
+      "joint": "Use the joint panel sliders to smoothly command individual joints.",
+      "settling": "Viscous-damped soft-landing in progress — fading gravity compensation until stationary (Space for immediate E-STOP)."
     }
+  },
+  "poses": {
+    "title": "Pose Memory & Recovery",
+    "lastPose": "Last Active Pose",
+    "noLastPose": "No record yet (auto-saved on disconnect)",
+    "restoreLast": "Restore Last Pose",
+    "parkPose": "Safe Park Pose",
+    "noParkPose": "Not set yet",
+    "setCurrentAsPark": "Set Current",
+    "parkSaved": "Current posture saved as Park Pose",
+    "parkAndDisconnect": "Park & Soft Disconnect",
+    "parkingAndDisconnecting": "Moving smoothly to Park Pose, then soft-landing to disconnect...",
+    "namePlaceholder": "Pose name (e.g. Ready, Pick)",
+    "saveCurrent": "Save Pose",
+    "savedOk": "Saved pose '{{name}}'",
+    "go": "Restore",
+    "delete": "Delete pose",
+    "restoring": "Smoothly restoring '{{name}}' via synchronized S-curve...",
+    "emptyHint": "Save frequent postures to smoothly recover after reconnect",
+    "realRestoreConfirm": "Real hardware will smoothly move to '{{name}}'. Verify the 3D URDF matches the physical arm and the workspace is clear. Continue?"
   },
   "teleop": {
     "title": "Teleop Control",

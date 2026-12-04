@@ -81,3 +81,54 @@ def test_rest_and_websocket_flow():
         r = client.post("/api/system/backend", json={"mode": "sim"})
         assert r.status_code == 200
         assert r.json()["mock"] is True
+
+
+def test_pose_persistence_auto_save_and_restore(tmp_path):
+    cfg = load_config()
+    fast_arm = cfg.get_arm("arm4").model_copy(
+        update={
+            "settle_kp_ramp_s": 0.05,
+            "settle_gravity_fade_s": 0.15,
+            "settle_hold_s": 0.05,
+            "settle_timeout_s": 1.5,
+        }
+    )
+    cfg.arms["arm4"] = fast_arm
+    cfg.poses_file = tmp_path / "poses.json"
+
+    mgr = ArmManager(cfg, mock=True)
+    app = create_app(mgr)
+
+    with TestClient(app) as client:
+        assert client.post("/api/arms/arm4/connect").status_code == 200
+        assert client.post("/api/arms/arm4/mode", json={"mode": "hold"}).status_code == 200
+
+        # Save a custom pose and a park pose
+        r = client.post("/api/arms/arm4/poses", json={"kind": "custom", "name": "ready"})
+        assert r.status_code == 200
+        assert len(r.json()["saved"]) == 1
+        assert r.json()["saved"][0]["name"] == "ready"
+
+        r = client.post("/api/arms/arm4/poses", json={"kind": "park"})
+        assert r.status_code == 200
+        assert r.json()["park"] is not None
+
+        # Graceful disconnect from HOLD auto-saves `last` pose and completes settling
+        r = client.post("/api/arms/arm4/disconnect")
+        assert r.status_code == 200
+        assert r.json()["connected"] is False
+
+        book = client.get("/api/arms/arm4/poses").json()
+        assert book["last"] is not None
+        assert len(book["last"]["q_rad"]) == 7
+
+        # Reconnect and restore `last` pose
+        assert client.post("/api/arms/arm4/connect").status_code == 200
+        r = client.post("/api/arms/arm4/poses/restore", json={"target": "last"})
+        assert r.status_code == 200
+        assert r.json()["mode"] == "joint"
+
+        # Delete custom pose cleanly
+        r = client.delete("/api/arms/arm4/poses/ready")
+        assert r.status_code == 200
+        assert r.json()["saved"] == []

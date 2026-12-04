@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ArmState, CameraInfo, HostGamepadState } from "./types";
+import type { ArmPoseBook, ArmState, CameraInfo, HostGamepadState } from "./types";
 
 export async function postApi<T = unknown>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
@@ -12,6 +12,21 @@ export async function postApi<T = unknown>(path: string, body?: unknown): Promis
     throw new Error(data.detail || res.statusText);
   }
   return data as T;
+}
+
+export async function deleteApi<T = unknown>(path: string): Promise<T> {
+  const res = await fetch(path, { method: "DELETE" });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.detail || res.statusText);
+  }
+  return data as T;
+}
+
+export async function fetchPoses(armName: string): Promise<ArmPoseBook> {
+  const res = await fetch(`/api/arms/${armName}/poses`);
+  if (!res.ok) return { last: null, park: null, saved: [] };
+  return (await res.json()) as ArmPoseBook;
 }
 
 export async function fetchCameras(): Promise<Record<string, CameraInfo>> {

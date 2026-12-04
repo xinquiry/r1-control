@@ -6,6 +6,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
@@ -24,7 +25,35 @@ class ControlMode(StrEnum):
     JOINT = "joint"  # smooth joint-space target tracking
     CARTESIAN = "cartesian"  # Pinocchio+Pink real-time Cartesian target / jog
     GUIDE = "guide"  # zero-kp gravity-compensated hand guidance
+    SETTLING = "settling"  # viscous-damped gravity-fade soft-landing before idle/disconnect
     FAULT = "fault"  # stopped after hardware/safety fault
+
+
+_ACTIVE_FOC_MODES = (
+    ControlMode.HOLD,
+    ControlMode.JOINT,
+    ControlMode.CARTESIAN,
+    ControlMode.GUIDE,
+)
+
+
+@dataclass(slots=True)
+class _JointTrajectory:
+    """Time-synchronized quintic S-curve trajectory across all 7 joints."""
+
+    q_start: np.ndarray
+    q_goal: np.ndarray
+    duration_s: float
+    elapsed_s: float = 0.0
+    settle_after: bool = False
+    disconnect_after: bool = False
+
+    def sample(self) -> np.ndarray:
+        if self.duration_s <= 1e-6:
+            return self.q_goal.copy()
+        u = min(1.0, max(0.0, self.elapsed_s / self.duration_s))
+        s = u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+        return self.q_start + s * (self.q_goal - self.q_start)
 
 
 class ArmController:
@@ -56,6 +85,8 @@ class ArmController:
         # Arm command state (radians, URDF frame)
         self._q_cmd = np.zeros(7, dtype=float)
         self._q_goal = np.zeros(7, dtype=float)
+        self._joint_traj: _JointTrajectory | None = None
+        self._kp_ramp_elapsed = float(config.soft_start_s)
         self._cart_pos = np.zeros(3, dtype=float)
         self._cart_rot = np.eye(3, dtype=float)
         self._cart_vel = np.zeros(6, dtype=float)  # [vx, vy, vz, wx, wy, wz]
@@ -64,6 +95,14 @@ class ArmController:
         self._vel_teleop_active = False
         self._was_translating = False
         self._was_rotating = False
+
+        # Viscous-damped soft-landing state
+        self._settle_elapsed = 0.0
+        self._settle_still_elapsed = 0.0
+        self._settle_start_kp_scale = 1.0
+        self._disconnect_after_settle = False
+        self._settle_done_evt = threading.Event()
+        self._settle_done_evt.set()
 
         # Gripper command state (motor-frame output radians + 2*pi power-on wrap offset)
         self._gripper_detected = False
@@ -133,12 +172,18 @@ class ArmController:
             self._fk = fk0
             self._q_cmd = q0.copy()
             self._q_goal = q0.copy()
+            self._joint_traj = None
+            self._kp_ramp_elapsed = 0.0
             self._cart_pos = fk0.position.copy()
             self._cart_rot = fk0.rotation.copy()
             self._cart_vel[:] = 0.0
             self._vel_teleop_active = False
             self._was_translating = False
             self._was_rotating = False
+            self._settle_elapsed = 0.0
+            self._settle_still_elapsed = 0.0
+            self._disconnect_after_settle = False
+            self._settle_done_evt.set()
             self._gripper_detected = bool(snap.gripper_ready)
             self._gripper_active = False
             self._gripper_wrap_offset = 0.0
@@ -160,14 +205,81 @@ class ArmController:
             self._thread.start()
             return self.state_dict()
 
-    def disconnect(self) -> None:
+    def current_pose_snapshot(self) -> dict | None:
+        """Return measured joints, TCP position, gripper opening, and active-FOC flag."""
+        with self._lock:
+            snap = self._snapshot
+            if snap is None or not snap.all_arm_ready:
+                return None
+            q_rad = [float(fb.q) for fb in snap.arm]
+            fk = self._fk or self.kin.fk(q_rad)
+            opening: float | None = None
+            if snap.gripper is not None and snap.gripper.ready:
+                gcfg = self.config.gripper
+                span = max(1e-6, gcfg.open_rad - gcfg.closed_rad)
+                logical_q = snap.gripper.q - self._gripper_wrap_offset
+                opening = float(np.clip((logical_q - gcfg.closed_rad) / span, 0.0, 1.0))
+            return {
+                "q_rad": q_rad,
+                "tcp_xyz_m": [float(v) for v in fk.position],
+                "gripper_opening": opening,
+                "is_active_foc": self._mode in _ACTIVE_FOC_MODES,
+            }
+
+    def _begin_settling_locked(self, *, disconnect_after: bool = False) -> bool:
+        """Transition an active FOC arm into viscous-damped gravity-fade soft-landing."""
+        if self._mode == ControlMode.SETTLING:
+            if disconnect_after:
+                self._disconnect_after_settle = True
+            return True
+        if self._mode not in _ACTIVE_FOC_MODES:
+            return False
+        prev_mode = self._mode
+        self._joint_traj = None
+        self._cart_vel[:] = 0.0
+        self._vel_teleop_active = False
+        self._was_translating = False
+        self._was_rotating = False
+        self._gripper_active = False
+        if prev_mode == ControlMode.GUIDE:
+            self._settle_start_kp_scale = 0.0
+        else:
+            self._settle_start_kp_scale = min(
+                1.0, self._kp_ramp_elapsed / max(1e-3, float(self.config.soft_start_s))
+            )
+        self._settle_elapsed = 0.0
+        self._settle_still_elapsed = 0.0
+        self._disconnect_after_settle = disconnect_after
+        self._settle_done_evt.clear()
+        self._mode = ControlMode.SETTLING
+        return True
+
+    def disconnect(self, *, graceful: bool = True) -> None:
+        wait_settle = False
+        with self._lock:
+            if (
+                graceful
+                and self._bus is not None
+                and self._bus.is_open()
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
+                wait_settle = self._begin_settling_locked(disconnect_after=False)
+
+        if wait_settle:
+            timeout = max(1.0, float(self.config.settle_timeout_s) + 1.5)
+            self._settle_done_evt.wait(timeout=timeout)
+
         self._stop_evt.set()
         thread = None
         with self._lock:
             thread = self._thread
             self._thread = None
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=1.5)
+        self._close_bus_locked()
+
+    def _close_bus_locked(self) -> None:
         with self._lock:
             if self._bus is not None:
                 try:
@@ -176,22 +288,34 @@ class ArmController:
                     self._bus.close()
                     self._bus = None
             self._mode = ControlMode.DISCONNECTED
+            self._joint_traj = None
             self._cart_vel[:] = 0.0
             self._vel_teleop_active = False
             self._was_translating = False
             self._was_rotating = False
+            self._disconnect_after_settle = False
+            self._settle_done_evt.set()
             self._gripper_active = False
 
     def set_mode(self, mode: ControlMode | str) -> dict:
         target_mode = ControlMode(mode)
+        if target_mode in (ControlMode.DISCONNECTED, ControlMode.FAULT):
+            raise ValueError(f"Cannot manually switch to '{target_mode.value}'")
         with self._lock:
             self._require_connected_locked()
+            if target_mode == ControlMode.SETTLING:
+                if not self._begin_settling_locked(disconnect_after=False):
+                    self._mode = ControlMode.IDLE
+                return self.state_dict()
             if target_mode == ControlMode.IDLE:
                 self._mode = ControlMode.IDLE
+                self._joint_traj = None
                 self._cart_vel[:] = 0.0
                 self._vel_teleop_active = False
                 self._was_translating = False
                 self._was_rotating = False
+                self._disconnect_after_settle = False
+                self._settle_done_evt.set()
                 self._fault_reason = None
                 return self.state_dict()
 
@@ -199,44 +323,92 @@ class ArmController:
                 raise RuntimeError(f"{self.name}: no feedback snapshot available")
 
             # Always anchor to the live measured pose on any FOC mode entry so there is zero jump.
+            prev_mode = self._mode
             q_now = np.array([fb.q for fb in self._snapshot.arm], dtype=float)
             fk_now = self.kin.fk(q_now)
             self._q_cmd = q_now.copy()
             self._q_goal = q_now.copy()
+            self._joint_traj = None
             self._cart_pos = fk_now.position.copy()
             self._cart_rot = fk_now.rotation.copy()
             self._cart_vel[:] = 0.0
             self._vel_teleop_active = False
             self._was_translating = False
             self._was_rotating = False
+            self._disconnect_after_settle = False
+            self._settle_done_evt.set()
             self._fault_reason = None
+            if prev_mode not in (ControlMode.HOLD, ControlMode.JOINT, ControlMode.CARTESIAN):
+                self._kp_ramp_elapsed = 0.0
             self._mode = target_mode
             return self.state_dict()
 
-    def go_home(self) -> dict:
-        """Smoothly move in joint space back to the natural +X-aligned home posture."""
+    def move_to_joint_pose(
+        self,
+        q_rad: Sequence[float],
+        *,
+        gripper_opening: float | None = None,
+        settle_after: bool = False,
+        disconnect_after: bool = False,
+    ) -> dict:
+        """Smoothly move all 7 joints synchronously (S-curve + kp soft-start) to `q_rad`."""
+        if len(q_rad) != 7:
+            raise ValueError("Expected 7 joint angles in radians")
         with self._lock:
             self._require_connected_locked()
             if self._snapshot is None:
                 raise RuntimeError(f"{self.name}: no feedback snapshot available")
+            prev_mode = self._mode
             q_now = np.array([fb.q for fb in self._snapshot.arm], dtype=float)
-            if self._mode in (ControlMode.IDLE, ControlMode.GUIDE, ControlMode.FAULT):
-                self._q_cmd = q_now.copy()
-            self._q_goal = self.kin.posture_ref.copy()
+            q_start = (
+                q_now.copy()
+                if prev_mode not in (ControlMode.HOLD, ControlMode.JOINT, ControlMode.CARTESIAN)
+                else self._q_cmd.copy()
+            )
+            q_goal = self.kin.clamp_q(q_rad, margin=1e-3)
+            max_delta = float(np.max(np.abs(q_goal - q_start)))
+            # Quintic S-curve peak speed factor is 1.875; keep peak within configured speed ceiling.
+            v_peak = max(0.15, float(self.config.max_joint_speed_rad_s) * self._speed_scale * 0.8)
+            duration_s = max(0.4, 1.875 * max_delta / v_peak) if max_delta > 1e-3 else 0.2
+
+            self._q_cmd = q_start.copy()
+            self._q_goal = q_goal.copy()
+            self._joint_traj = _JointTrajectory(
+                q_start=q_start,
+                q_goal=q_goal,
+                duration_s=duration_s,
+                elapsed_s=0.0,
+                settle_after=bool(settle_after or disconnect_after),
+                disconnect_after=bool(disconnect_after),
+            )
             self._cart_vel[:] = 0.0
             self._vel_teleop_active = False
             self._was_translating = False
             self._was_rotating = False
+            self._disconnect_after_settle = False
+            self._settle_done_evt.set()
             self._fault_reason = None
+            if prev_mode not in (ControlMode.HOLD, ControlMode.JOINT, ControlMode.CARTESIAN):
+                self._kp_ramp_elapsed = 0.0
             self._mode = ControlMode.JOINT
-            return self.state_dict()
+
+        if gripper_opening is not None and self.config.gripper.enabled and self._gripper_detected:
+            self.set_gripper_opening(gripper_opening)
+        return self.state_dict()
+
+    def go_home(self) -> dict:
+        """Smoothly move in joint space back to the natural +X-aligned home posture."""
+        return self.move_to_joint_pose(self.kin.posture_ref)
 
     def estop(self, reason: str = "Emergency stop requested") -> dict:
         with self._lock:
+            self._joint_traj = None
             self._cart_vel[:] = 0.0
             self._vel_teleop_active = False
             self._was_translating = False
             self._was_rotating = False
+            self._disconnect_after_settle = False
+            self._settle_done_evt.set()
             self._gripper_active = False
             if self._bus is not None and self._bus.is_open():
                 self._mode = ControlMode.IDLE
@@ -288,6 +460,7 @@ class ArmController:
                 raise RuntimeError(
                     f"{self.name}: switch to JOINT mode explicitly before setting joint targets"
                 )
+            self._joint_traj = None
             self._q_goal = self.kin.clamp_q(q_rad)
             return self.state_dict()
 
@@ -300,6 +473,7 @@ class ArmController:
                 raise RuntimeError(
                     f"{self.name}: switch to JOINT mode explicitly before jogging joints"
                 )
+            self._joint_traj = None
             goal = self._q_goal.copy()
             goal[joint_index] += float(delta_rad)
             self._q_goal = self.kin.clamp_q(goal)
@@ -424,12 +598,18 @@ class ArmController:
             prev_t = t0
 
             try:
-                self._step_once(dt, t0)
+                should_close = self._step_once(dt, t0)
+                if should_close:
+                    self._close_bus_locked()
+                    break
             except Exception as exc:  # pragma: no cover - safety catch-all
                 with self._lock:
                     self._mode = ControlMode.FAULT
                     self._fault_reason = f"Control loop error: {exc}"
+                    self._joint_traj = None
                     self._cart_vel[:] = 0.0
+                    self._disconnect_after_settle = False
+                    self._settle_done_evt.set()
                     self._gripper_active = False
                     if self._bus is not None and self._bus.is_open():
                         self._bus.stop_all()
@@ -439,11 +619,12 @@ class ArmController:
             if sleep_s > 0:
                 time.sleep(sleep_s)
 
-    def _step_once(self, dt: float, now: float) -> None:
+    def _step_once(self, dt: float, now: float) -> bool:
+        close_after_step = False
         with self._lock:
             bus = self._bus
             if bus is None or not bus.is_open():
-                return
+                return False
             snap = bus.snapshot()
             self._snapshot = snap
             q_meas = np.array([fb.q for fb in snap.arm], dtype=float)
@@ -454,21 +635,19 @@ class ArmController:
             mode = self._mode
             max_step = self.config.max_joint_speed_rad_s * self._speed_scale * dt
 
-            # Hardware fault & over-temperature checks while active in FOC
-            if mode in (
-                ControlMode.HOLD,
-                ControlMode.JOINT,
-                ControlMode.CARTESIAN,
-                ControlMode.GUIDE,
-            ):
+            # Hardware fault & over-temperature checks while active in FOC or SETTLING
+            if mode in (*_ACTIVE_FOC_MODES, ControlMode.SETTLING):
                 fault = self._check_hardware_health(snap, q_meas, mode)
                 if fault is not None:
                     self._mode = ControlMode.FAULT
                     self._fault_reason = fault
+                    self._joint_traj = None
                     self._cart_vel[:] = 0.0
+                    self._disconnect_after_settle = False
+                    self._settle_done_evt.set()
                     self._gripper_active = False
                     bus.stop_all()
-                    return
+                    return False
 
             # Compute arm commands according to mode
             if mode in (ControlMode.IDLE, ControlMode.FAULT, ControlMode.DISCONNECTED):
@@ -480,7 +659,47 @@ class ArmController:
                     else np.zeros(7, dtype=float)
                 )
 
-                if mode == ControlMode.GUIDE:
+                if mode == ControlMode.SETTLING:
+                    self._settle_elapsed += dt
+                    self._q_cmd = q_meas.copy()
+                    kp_ramp = max(1e-3, float(self.config.settle_kp_ramp_s))
+                    grav_fade = max(1e-3, float(self.config.settle_gravity_fade_s))
+                    kp_alpha = max(0.0, 1.0 - self._settle_elapsed / kp_ramp) * (
+                        self._settle_start_kp_scale
+                    )
+                    grav_alpha = max(0.0, 1.0 - self._settle_elapsed / grav_fade)
+
+                    max_dq = max(abs(float(fb.dq)) for fb in snap.arm)
+                    if grav_alpha <= 0.0 and max_dq <= float(
+                        self.config.settle_vel_threshold_rad_s
+                    ):
+                        self._settle_still_elapsed += dt
+                    else:
+                        self._settle_still_elapsed = 0.0
+
+                    settled = self._settle_still_elapsed >= float(
+                        self.config.settle_hold_s
+                    ) or self._settle_elapsed >= float(self.config.settle_timeout_s)
+                    if settled:
+                        self._mode = ControlMode.IDLE
+                        close_after_step = self._disconnect_after_settle
+                        self._disconnect_after_settle = False
+                        self._settle_done_evt.set()
+                        arm_cmds = [MotorCommand(mode=0) for _ in range(7)]
+                    else:
+                        arm_cmds = [
+                            MotorCommand(
+                                q=float(q_meas[i]),
+                                dq=0.0,
+                                tau=float(tau_ff[i]) * grav_alpha,
+                                kp=float(self.config.arm_kp[i]) * kp_alpha,
+                                kd=float(self.config.settle_kd[i]),
+                                mode=1,
+                                timeout=True,
+                            )
+                            for i in range(7)
+                        ]
+                elif mode == ControlMode.GUIDE:
                     self._q_cmd = q_meas.copy()
                     arm_cmds = [
                         MotorCommand(
@@ -495,9 +714,30 @@ class ArmController:
                         for i in range(7)
                     ]
                 else:
+                    self._kp_ramp_elapsed = min(
+                        float(self.config.soft_start_s), self._kp_ramp_elapsed + dt
+                    )
+                    kp_scale = (
+                        min(1.0, self._kp_ramp_elapsed / float(self.config.soft_start_s))
+                        if self.config.soft_start_s > 1e-4
+                        else 1.0
+                    )
                     if mode == ControlMode.JOINT:
-                        delta = self._q_goal - self._q_cmd
-                        self._q_cmd = self._q_cmd + np.clip(delta, -max_step, max_step)
+                        if self._joint_traj is not None:
+                            self._joint_traj.elapsed_s += dt
+                            self._q_cmd = self._joint_traj.sample()
+                            if self._joint_traj.elapsed_s >= self._joint_traj.duration_s:
+                                traj = self._joint_traj
+                                self._q_cmd = traj.q_goal.copy()
+                                self._q_goal = traj.q_goal.copy()
+                                self._joint_traj = None
+                                if traj.settle_after:
+                                    self._begin_settling_locked(
+                                        disconnect_after=traj.disconnect_after
+                                    )
+                        else:
+                            delta = self._q_goal - self._q_cmd
+                            self._q_cmd = self._q_cmd + np.clip(delta, -max_step, max_step)
                     elif mode == ControlMode.CARTESIAN:
                         # Auto-zero continuous velocity if client stopped streaming (deadman watchdog).
                         if now - self._cart_vel_stamp > self._cart_vel_timeout_s:
@@ -634,7 +874,7 @@ class ArmController:
                             q=float(self._q_cmd[i]),
                             dq=0.0,
                             tau=float(tau_ff[i]),
-                            kp=float(self.config.arm_kp[i]),
+                            kp=float(self.config.arm_kp[i]) * kp_scale,
                             kd=float(self.config.arm_kd[i]),
                             mode=1,
                             timeout=True,
@@ -645,7 +885,7 @@ class ArmController:
             # Compute gripper command
             gripper_cmd: MotorCommand | None = None
             if self.config.gripper.enabled and self._gripper_detected:
-                if self._gripper_active and mode != ControlMode.FAULT:
+                if self._gripper_active and mode not in (ControlMode.FAULT, ControlMode.SETTLING):
                     gcfg = self.config.gripper
                     g_step = gcfg.max_speed_rad_s * dt
                     g_delta = self._gripper_q_goal - self._gripper_q_cmd
@@ -664,6 +904,7 @@ class ArmController:
 
         # Perform serial I/O outside Python lock
         bus.step(arm_cmds, gripper_cmd)
+        return close_after_step
 
     def _check_hardware_health(
         self, snap: BusSnapshot, q_meas: np.ndarray, mode: ControlMode
@@ -673,7 +914,7 @@ class ArmController:
                 return f"J{i + 1} hardware error 0x{fb.error_code:x}"
             if fb.max_temp > self.config.max_temperature_c:
                 return f"J{i + 1} over-temperature ({fb.max_temp} C > {self.config.max_temperature_c} C)"
-            if mode != ControlMode.GUIDE:
+            if mode not in (ControlMode.GUIDE, ControlMode.SETTLING):
                 err = abs(float(self._q_cmd[i]) - float(q_meas[i]))
                 if err > self.config.max_tracking_error_rad:
                     return (
@@ -710,6 +951,13 @@ class ArmController:
                     "error_code": gfb.error_code,
                 }
 
+            settling_progress: float | None = None
+            if self._mode == ControlMode.SETTLING:
+                total_est = max(
+                    0.5, float(self.config.settle_gravity_fade_s) + float(self.config.settle_hold_s)
+                )
+                settling_progress = round(min(1.0, self._settle_elapsed / total_est), 3)
+
             return {
                 "name": self.name,
                 "side": self.config.side,
@@ -719,6 +967,8 @@ class ArmController:
                 "mock": self.mock,
                 "connected": self.is_connected,
                 "mode": self._mode.value,
+                "settling_progress": settling_progress,
+                "motion_active": self._joint_traj is not None,
                 "fault": self._fault_reason,
                 "speed_scale": round(self._speed_scale, 3),
                 "gravity_comp": self._gravity_enabled,

@@ -115,7 +115,7 @@ def test_velocity_teleop_no_orientation_windup_and_reanchor():
         assert pos_lag < 1e-3
         assert rot_lag < 0.5
     finally:
-        ctrl.disconnect()
+        ctrl.disconnect(graceful=False)
 
 
 def test_escape_multi_joint_limit_corner_and_go_home():
@@ -137,13 +137,52 @@ def test_escape_multi_joint_limit_corner_and_go_home():
         st_after = ctrl.state_dict()
         assert st_after["tcp"]["xyz_m"][0] - start_x > 0.03
 
-        # Go Home smoothly moves back toward +X-aligned posture_ref in JOINT mode
+        # Go Home smoothly moves back toward +X-aligned posture_ref in JOINT mode (S-curve)
+        q_before_home = np.array([j["q_rad"] for j in st_after["joints"]])
         st_home = ctrl.go_home()
         assert st_home["mode"] == "joint"
-        time.sleep(0.25)
+        assert st_home["motion_active"] is True
+        time.sleep(0.8)
         q_mid = np.array([j["q_rad"] for j in ctrl.state_dict()["joints"]])
         assert np.linalg.norm(q_mid - ctrl.kin.posture_ref) < np.linalg.norm(
-            np.array(q_stuck) - ctrl.kin.posture_ref
+            q_before_home - ctrl.kin.posture_ref
         )
     finally:
-        ctrl.disconnect()
+        ctrl.disconnect(graceful=False)
+
+
+def test_soft_landing_disconnect_and_estop_abort():
+    """Disconnecting from FOC enters SETTLING (viscous damping fade) until stable, E-STOP aborts instantly."""
+    cfg = load_config()
+    arm_cfg = cfg.get_arm("arm4").model_copy(
+        update={
+            "settle_kp_ramp_s": 0.08,
+            "settle_gravity_fade_s": 0.25,
+            "settle_hold_s": 0.08,
+            "settle_timeout_s": 2.0,
+        }
+    )
+    ctrl = ArmController(arm_cfg, mock=True)
+    try:
+        ctrl.connect()
+        ctrl.set_mode(ControlMode.HOLD)
+        time.sleep(0.06)
+
+        t0 = time.monotonic()
+        ctrl.disconnect(graceful=True)
+        elapsed = time.monotonic() - t0
+        # Must spend at least gravity_fade + hold time settling before cutting bus
+        assert elapsed >= 0.30
+        assert ctrl.is_connected is False
+        assert ctrl.mode == ControlMode.DISCONNECTED
+
+        # Reconnect and verify E-STOP aborts an in-progress SETTLING immediately
+        ctrl.connect()
+        ctrl.set_mode(ControlMode.HOLD)
+        ctrl.set_mode(ControlMode.SETTLING)
+        assert ctrl.mode == ControlMode.SETTLING
+        assert ctrl.state_dict()["settling_progress"] is not None
+        ctrl.estop("abort settle")
+        assert ctrl.mode == ControlMode.IDLE
+    finally:
+        ctrl.disconnect(graceful=False)

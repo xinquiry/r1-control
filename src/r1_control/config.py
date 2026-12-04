@@ -64,6 +64,13 @@ class ArmConfig(BaseModel):
     guide_kd: list[float] = Field(
         default_factory=lambda: [0.35, 0.35, 0.30, 0.30, 0.20, 0.20, 0.15]
     )
+    settle_kd: list[float] = Field(default_factory=lambda: [3.0, 3.5, 2.5, 3.0, 1.5, 1.0, 0.8])
+    settle_kp_ramp_s: float = 0.4
+    settle_gravity_fade_s: float = 2.8
+    settle_vel_threshold_rad_s: float = 0.04
+    settle_hold_s: float = 0.5
+    settle_timeout_s: float = 6.0
+    soft_start_s: float = 0.5
     max_joint_speed_rad_s: float = 1.5
     max_tracking_error_rad: float = 0.6
     max_temperature_c: int = 65
@@ -79,16 +86,17 @@ class ArmConfig(BaseModel):
     tcp_offset_xyz_m: tuple[float, float, float] = (0.0, -0.12, 0.0)
     tcp_offset_rpy_rad: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
-    @field_validator("arm_kp", "arm_kd", "guide_kd")
+    @field_validator("arm_kp", "arm_kd", "guide_kd", "settle_kd")
     @classmethod
     def _check_len7(cls, v: list[float]) -> list[float]:
         if len(v) != 7:
-            raise ValueError("arm_kp / arm_kd / guide_kd must have 7 values")
+            raise ValueError("arm_kp / arm_kd / guide_kd / settle_kd must have 7 values")
         return v
 
 
 class SystemConfig(BaseModel):
     sdk_dir: Path = Path("/home/xy/arm/r1-7a_upstream")
+    poses_file: Path = Path("results/poses.json")
     arms: dict[str, ArmConfig]
 
     def get_arm(self, name: str) -> ArmConfig:
@@ -121,6 +129,7 @@ def load_config(path: str | Path | None = None) -> SystemConfig:
         os.environ.get("R1_SDK_DIR", raw.get("sdk_dir", "third_party/r1-7a_sdk")),
         root,
     )
+    poses_file = _resolve_path(raw.get("poses_file", "results/poses.json"), root)
 
     arms: dict[str, ArmConfig] = {}
     for name, item in (raw.get("arms") or {}).items():
@@ -130,4 +139,4 @@ def load_config(path: str | Path | None = None) -> SystemConfig:
         merged["calibration"] = _resolve_path(merged["calibration"], root)
         arms[name] = ArmConfig.model_validate(merged)
 
-    return SystemConfig(sdk_dir=sdk_dir, arms=arms)
+    return SystemConfig(sdk_dir=sdk_dir, poses_file=poses_file, arms=arms)

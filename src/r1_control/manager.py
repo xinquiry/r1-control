@@ -40,8 +40,7 @@ class ArmManager:
         with self._lock:
             if target == self.mock:
                 return self.list_states()
-            self.estop_all("Switching simulation/hardware backend")
-            self.close_all()
+            self.close_all(graceful=True)
             self.mock = target
             self.arms = self._build_arms(target)
             return self.list_states()
@@ -63,8 +62,8 @@ class ArmManager:
                     ctrl.estop(reason)
             return self.list_states()
 
-    def close_all(self) -> None:
+    def close_all(self, *, graceful: bool = True) -> None:
         with self._lock:
             for ctrl in self.arms.values():
                 if ctrl.is_connected:
-                    ctrl.disconnect()
+                    ctrl.disconnect(graceful=graceful)
