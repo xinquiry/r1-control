@@ -79,6 +79,9 @@ class ArmConfig(BaseModel):
     workspace_min_z_m: float = -0.05
     gravity_comp_enabled: bool = True
     gravity_comp_scale: float = 1.0
+    home_q_rad: list[float] = Field(
+        default_factory=lambda: [1.5708, 0.02, 0.0, 0.02, 0.0, -0.45, 0.0]
+    )
     ik: IKConfig = Field(default_factory=IKConfig)
     operator_yaw_deg: float = 0.0
     gripper: GripperConfig = Field(default_factory=GripperConfig)
@@ -86,11 +89,13 @@ class ArmConfig(BaseModel):
     tcp_offset_xyz_m: tuple[float, float, float] = (0.0, -0.12, 0.0)
     tcp_offset_rpy_rad: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
-    @field_validator("arm_kp", "arm_kd", "guide_kd", "settle_kd")
+    @field_validator("arm_kp", "arm_kd", "guide_kd", "settle_kd", "home_q_rad")
     @classmethod
     def _check_len7(cls, v: list[float]) -> list[float]:
         if len(v) != 7:
-            raise ValueError("arm_kp / arm_kd / guide_kd / settle_kd must have 7 values")
+            raise ValueError(
+                "arm_kp / arm_kd / guide_kd / settle_kd / home_q_rad must have 7 values"
+            )
         return v
 
 

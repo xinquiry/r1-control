@@ -80,7 +80,8 @@ class ArmController:
         self._fault_reason: str | None = None
         self._snapshot: BusSnapshot | None = None
         self._fk: FKResult | None = None
-        self._default_fk: FKResult = self.kin.fk(self.kin.posture_ref)
+        self._home_q: np.ndarray = self.kin.clamp_q(config.home_q_rad, margin=1e-3)
+        self._default_fk: FKResult = self.kin.fk(self._home_q)
 
         # Arm command state (radians, URDF frame)
         self._q_cmd = np.zeros(7, dtype=float)
@@ -397,8 +398,8 @@ class ArmController:
         return self.state_dict()
 
     def go_home(self) -> dict:
-        """Smoothly move in joint space back to the natural +X-aligned home posture."""
-        return self.move_to_joint_pose(self.kin.posture_ref)
+        """Smoothly move in joint space back to the self-supported +X-aligned home posture."""
+        return self.move_to_joint_pose(self._home_q)
 
     def estop(self, reason: str = "Emergency stop requested") -> dict:
         with self._lock:
