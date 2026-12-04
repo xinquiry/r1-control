@@ -81,5 +81,5 @@ uv run r1 mcp --server-url http://127.0.0.1:8090
 
 # 6. （实验性）Mac 直连真机：同一条命令在 macOS 上编译原生后端，详见 cpp/macos/README.md
 ./scripts/build_native.sh
-caffeinate -dims uv run r1 serve --host 127.0.0.1 --port 8090
+./scripts/serve_macos.sh          # 用 caffeinate 包装 r1 serve，防止 Mac 休眠
 ```

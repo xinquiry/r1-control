@@ -86,7 +86,7 @@ uv run r1 serve --mock --host 127.0.0.1 --port 8090
 cd /path/to/r1-control
 ./scripts/build_native.sh          # 生成 src/r1_control/_native*.so
 uv run r1 devices                  # 检查串口与相机是否识别
-caffeinate -dims uv run r1 serve --host 127.0.0.1 --port 8090
+./scripts/serve_macos.sh           # 等价于 caffeinate -dims uv run r1 serve --host 127.0.0.1 --port 8090
 ```
 
 - **串口与相机无需改配置**：`/dev/serial/by-id/usb-FTDI_..._<序列号>-if00-port0` 会自动映射为
@@ -94,7 +94,7 @@ caffeinate -dims uv run r1 serve --host 127.0.0.1 --port 8090
   对应的 macOS 摄像头（仅 RGB，深度流仍只支持 Linux）。首次使用需在「系统设置 → 隐私与安全性 →
   摄像头」里给终端授权。
 - **务必防止休眠**：Mac 一旦休眠，控制环会冻结，电机靠自身超时保护进入阻尼，机械臂会缓慢下沉。
-  请像上面那样用 `caffeinate` 启动，并接上电源。
+  请用上面的 `serve_macos.sh`（内部调用 `caffeinate`）启动，并接上电源。
 - **首次上电前**仍按 [3.1](#31-首次真机上电标准操作流程) 的流程核对 3D 模型与真机姿态。
 
 ---
@@ -296,4 +296,6 @@ uv run r1 mcp --transport streamable-http --host 127.0.0.1 --port 8091 --server-
 | **移动方向与肉眼相反或偏 90°** | 调整遥操卡片中的 **「世界坐标系外参 (Base Yaw)」** 或 **「操作视角朝向」** |
 | **某方向推不动 / 顶部出现限位或边界提示** | 机械臂已到达物理工作空间边界或关节限位；反方向推即可瞬时退出，或点顶部 **「回初始位」** 舒展复位 |
 | **夹爪温度偏高或报过温** | 夹爪会自动独立卸载保护（不影响机械臂）；切到 **「轻柔 (40%)」** 力度档，待温度降至 `55°C` 以下即可恢复 |
+| **相机画面卡住不动** | 相机断流（USB 瞬断、主机休眠、重新插拔）后，采集线程会在约 1.5 s 内自动重新打开设备；超过 2 s 的旧帧不会再当作实时画面返回。可在 `/api/cameras` 的 `frame_age_s` 与 `error` 字段查看状态 |
+| **重启服务后连接报“串口已被占用”** | 旧进程没有退出。服务现在带 3 s 的优雅关闭超时，会先缓降并释放串口；如仍有残留进程，对它发送 `kill -INT <pid>` |
 | **本地浏览器突然断连（SSH 转发中断）** | ThinkPad 后端服务不会受影响；重新建立 SSH 端口转发即可自动重连 WebSocket |
