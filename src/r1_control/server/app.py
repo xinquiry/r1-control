@@ -86,6 +86,13 @@ class CartesianTargetRequest(BaseModel):
     rpy_rad: list[float] | None = Field(default=None, min_length=3, max_length=3)
 
 
+class CartesianDeltaRequest(BaseModel):
+    dxyz_m: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3)
+    drpy_deg: list[float] = Field(
+        default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3
+    )
+
+
 class GripperRequest(BaseModel):
     opening: float | None = Field(default=None, ge=0.0, le=1.0)
     force_scale: float | None = Field(default=None, ge=0.25, le=1.0)
@@ -400,6 +407,14 @@ def create_app(manager: ArmManager) -> FastAPI:
         ctrl = _get_arm_or_404(manager, name)
         try:
             return ctrl.set_cartesian_target(req.xyz_m, _resolve_rpy_rad(req))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/arms/{name}/cartesian/delta")
+    async def jog_cartesian_delta(name: str, req: CartesianDeltaRequest):
+        ctrl = _get_arm_or_404(manager, name)
+        try:
+            return ctrl.jog_cartesian_delta(req.dxyz_m, [math.radians(v) for v in req.drpy_deg])
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -103,6 +103,17 @@ def _cmd_build_native(args) -> int:
     return subprocess.call(cmd)
 
 
+def _cmd_mcp(args) -> int:
+    from .mcp_server import create_mcp_server
+
+    server = create_mcp_server(base_url=args.server_url)
+    if args.transport == "stdio":
+        server.run(transport="stdio")
+    else:
+        server.run(transport=args.transport, host=args.host, port=args.port)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="r1", description="Unitree R1-7A + Dex1 control CLI")
     parser.add_argument("--config", type=str, default=None, help="Path to arms.yaml")
@@ -133,6 +144,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_bld.add_argument("--sdk-dir", default=None, help="Override R1_SDK_DIR")
     p_bld.set_defaults(func=_cmd_build_native)
+
+    p_mcp = sub.add_parser(
+        "mcp", help="Run Model Context Protocol (MCP) server for VLM agents (bridged to r1 serve)"
+    )
+    p_mcp.add_argument(
+        "--server-url",
+        default="http://127.0.0.1:8090",
+        help="Running r1 serve base URL (default: http://127.0.0.1:8090)",
+    )
+    p_mcp.add_argument(
+        "--transport",
+        choices=["stdio", "streamable-http", "sse"],
+        default="stdio",
+        help="MCP transport (default: stdio)",
+    )
+    p_mcp.add_argument("--host", default="127.0.0.1", help="Bind host for HTTP/SSE transport")
+    p_mcp.add_argument("--port", type=int, default=8091, help="Bind port for HTTP/SSE transport")
+    p_mcp.set_defaults(func=_cmd_mcp)
 
     args = parser.parse_args(argv)
     return int(args.func(args))
