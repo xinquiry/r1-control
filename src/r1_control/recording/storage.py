@@ -1,4 +1,4 @@
-"""LeRobot v2.1-compatible Parquet + MP4 trajectory dataset storage."""
+"""LeRobot v2.1/v3.0-compatible Parquet + dual-camera MP4 + q01/q99 stats dataset storage."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -18,6 +19,7 @@ import pyarrow.parquet as pq
 
 CHUNKS_SIZE = 1000
 VIDEO_KEY = "observation.images.wrist"
+SCENE_VIDEO_KEY = "observation.images.scene"
 
 PARQUET_SCHEMA = pa.schema(
     [
@@ -37,6 +39,15 @@ STATE_NAMES = ["J1", "J2", "J3", "J4", "J5", "J6", "J7", "gripper"]
 VEL_NAMES = ["J1", "J2", "J3", "J4", "J5", "J6", "J7"]
 TCP_NAMES = ["x", "y", "z", "roll", "pitch", "yaw"]
 
+STATS_COLUMNS = (
+    "observation.state",
+    "observation.velocity",
+    "observation.effort",
+    "observation.tcp_pose",
+    "action",
+    "timestamp",
+)
+
 
 @dataclass(slots=True)
 class LoadedTrajectory:
@@ -55,6 +66,22 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _compute_feature_stats(arr: np.ndarray) -> dict[str, Any]:
+    """Compute LeRobot / pi0.5 normalization statistics including q01 and q99 quantiles."""
+    data = np.asarray(arr, dtype=np.float64)
+    if data.ndim == 1:
+        data = data[:, None]
+    return {
+        "min": [round(float(v), 6) for v in np.min(data, axis=0)],
+        "max": [round(float(v), 6) for v in np.max(data, axis=0)],
+        "mean": [round(float(v), 6) for v in np.mean(data, axis=0)],
+        "std": [round(float(v), 6) for v in np.std(data, axis=0)],
+        "q01": [round(float(v), 6) for v in np.quantile(data, 0.01, axis=0)],
+        "q99": [round(float(v), 6) for v in np.quantile(data, 0.99, axis=0)],
+        "count": [int(data.shape[0])],
+    }
 
 
 def _encode_video_mp4(frames_bgr: list[np.ndarray], out_path: Path, fps: float) -> bool:
@@ -133,7 +160,7 @@ def _encode_video_mp4(frames_bgr: list[np.ndarray], out_path: Path, fps: float) 
 
 
 class LeRobotDatasetStore:
-    """Thread-safe LeRobot v2.1-style Parquet + MP4 dataset store under `root_dir`."""
+    """Thread-safe LeRobot Parquet + dual-camera MP4 + q01/q99 stats store under `root_dir`."""
 
     def __init__(self, root_dir: str | Path, *, default_fps: int = 30) -> None:
         self.root = Path(root_dir)
@@ -153,8 +180,8 @@ class LeRobotDatasetStore:
     def _data_rel(self, episode_index: int) -> str:
         return f"data/{self._chunk_id(episode_index)}/episode_{episode_index:06d}.parquet"
 
-    def _video_rel(self, episode_index: int) -> str:
-        return f"videos/{self._chunk_id(episode_index)}/{VIDEO_KEY}/episode_{episode_index:06d}.mp4"
+    def _video_rel(self, episode_index: int, video_key: str = VIDEO_KEY) -> str:
+        return f"videos/{self._chunk_id(episode_index)}/{video_key}/episode_{episode_index:06d}.mp4"
 
     def _load_meta_locked(self) -> None:
         self._episodes.clear()
@@ -181,9 +208,60 @@ class LeRobotDatasetStore:
                 try:
                     ep = json.loads(line)
                     idx = int(ep["episode_index"])
+                    # Backfill newer dual-video keys for older single-camera episodes
+                    if "has_wrist_video" not in ep:
+                        ep["has_wrist_video"] = bool(ep.get("has_video") and ep.get("video_file"))
+                        ep["wrist_video_file"] = ep.get("video_file") if ep["has_wrist_video"] else None
+                    if "has_scene_video" not in ep:
+                        ep["has_scene_video"] = False
+                        ep["scene_video_file"] = None
                     self._episodes[idx] = ep
                 except Exception:
                     continue
+
+    def _write_stats_locked(self, eps_sorted: list[dict]) -> None:
+        """Recompute global meta/stats.json and meta/episodes_stats.jsonl with q01/q99 quantiles."""
+        per_col_chunks: dict[str, list[np.ndarray]] = {col: [] for col in STATS_COLUMNS}
+        ep_stat_lines: list[str] = []
+
+        for ep in eps_sorted:
+            data_abs = self.root / str(ep["data_file"])
+            if not data_abs.is_file():
+                continue
+            try:
+                table = pq.read_table(data_abs, columns=list(STATS_COLUMNS))
+            except Exception:
+                continue
+            ep_stats: dict[str, Any] = {}
+            for col in STATS_COLUMNS:
+                if col not in table.column_names:
+                    continue
+                arr = np.asarray(table[col].to_pylist(), dtype=np.float64)
+                if arr.size == 0:
+                    continue
+                per_col_chunks[col].append(arr)
+                ep_stats[col] = _compute_feature_stats(arr)
+            ep_stat_lines.append(
+                json.dumps(
+                    {"episode_index": int(ep["episode_index"]), "stats": ep_stats},
+                    ensure_ascii=False,
+                )
+            )
+
+        global_stats: dict[str, Any] = {}
+        for col, chunks in per_col_chunks.items():
+            if chunks:
+                merged = np.concatenate(chunks, axis=0)
+                global_stats[col] = _compute_feature_stats(merged)
+
+        _atomic_write_text(
+            self.meta_dir / "stats.json",
+            json.dumps(global_stats, indent=2, ensure_ascii=False) + "\n",
+        )
+        ep_stats_text = "\n".join(ep_stat_lines)
+        if ep_stats_text:
+            ep_stats_text += "\n"
+        _atomic_write_text(self.meta_dir / "episodes_stats.jsonl", ep_stats_text)
 
     def _write_meta_locked(self) -> None:
         self.meta_dir.mkdir(parents=True, exist_ok=True)
@@ -204,7 +282,35 @@ class LeRobotDatasetStore:
         _atomic_write_text(self.meta_dir / "tasks.jsonl", tasks_text)
 
         total_frames = sum(int(ep.get("length", 0)) for ep in eps_sorted)
-        total_videos = sum(1 for ep in eps_sorted if ep.get("has_video"))
+        total_videos = sum(
+            (1 if ep.get("has_wrist_video") else 0) + (1 if ep.get("has_scene_video") else 0)
+            for ep in eps_sorted
+        )
+        video_meta_info = {
+            "video.fps": float(self.default_fps),
+            "video.codec": "h264",
+            "video.pix_fmt": "yuv420p",
+            "video.is_depth_map": False,
+        }
+        features: dict[str, Any] = {
+            "observation.state": {"dtype": "float32", "shape": [8], "names": STATE_NAMES},
+            "observation.velocity": {"dtype": "float32", "shape": [7], "names": VEL_NAMES},
+            "observation.effort": {"dtype": "float32", "shape": [8], "names": STATE_NAMES},
+            "observation.tcp_pose": {"dtype": "float32", "shape": [6], "names": TCP_NAMES},
+            "action": {"dtype": "float32", "shape": [8], "names": STATE_NAMES},
+            VIDEO_KEY: {
+                "dtype": "video",
+                "shape": [480, 640, 3],
+                "names": ["height", "width", "channel"],
+                "info": video_meta_info,
+            },
+            SCENE_VIDEO_KEY: {
+                "dtype": "video",
+                "shape": [480, 640, 3],
+                "names": ["height", "width", "channel"],
+                "info": video_meta_info,
+            },
+        }
         info = {
             "codebase_version": "v2.1",
             "robot_type": "unitree_r1_7a",
@@ -215,23 +321,13 @@ class LeRobotDatasetStore:
             "chunks_size": CHUNKS_SIZE,
             "fps": self.default_fps,
             "data_path": "data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet",
-            "video_path": f"videos/chunk-{{episode_chunk:03d}}/{VIDEO_KEY}/episode_{{episode_index:06d}}.mp4",
-            "features": {
-                "observation.state": {"dtype": "float32", "shape": [8], "names": STATE_NAMES},
-                "observation.velocity": {"dtype": "float32", "shape": [7], "names": VEL_NAMES},
-                "observation.effort": {"dtype": "float32", "shape": [8], "names": STATE_NAMES},
-                "observation.tcp_pose": {"dtype": "float32", "shape": [6], "names": TCP_NAMES},
-                "action": {"dtype": "float32", "shape": [8], "names": STATE_NAMES},
-                VIDEO_KEY: {
-                    "dtype": "video",
-                    "shape": [480, 640, 3],
-                    "names": ["height", "width", "channel"],
-                },
-            },
+            "video_path": "videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4",
+            "features": features,
         }
         _atomic_write_text(
             self.meta_dir / "info.json", json.dumps(info, indent=2, ensure_ascii=False) + "\n"
         )
+        self._write_stats_locked(eps_sorted)
 
     def _get_or_create_task_index_locked(self, task: str) -> int:
         clean = task.strip() or "teleop_demo"
@@ -253,11 +349,42 @@ class LeRobotDatasetStore:
             ep = self._episodes.get(int(episode_index))
             return dict(ep) if ep is not None else None
 
-    def video_path(self, episode_index: int) -> Path | None:
+    def get_stats(self) -> dict[str, Any]:
+        with self._lock:
+            stats_path = self.meta_dir / "stats.json"
+            if not stats_path.is_file():
+                if self._episodes:
+                    self._write_meta_locked()
+                else:
+                    return {}
+            try:
+                return json.loads(stats_path.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+
+    def video_path(
+        self, episode_index: int, camera: Literal["wrist", "scene"] | None = None
+    ) -> Path | None:
         meta = self.get_episode_meta(episode_index)
-        if not meta or not meta.get("has_video") or not meta.get("video_file"):
+        if not meta:
             return None
-        path = self.root / str(meta["video_file"])
+
+        if camera == "scene":
+            rel = meta.get("scene_video_file")
+        elif camera == "wrist":
+            rel = meta.get("wrist_video_file") or (
+                meta.get("video_file") if meta.get("has_wrist_video", True) else None
+            )
+        else:
+            rel = (
+                meta.get("wrist_video_file")
+                or meta.get("video_file")
+                or meta.get("scene_video_file")
+            )
+
+        if not rel:
+            return None
+        path = self.root / str(rel)
         return path if path.is_file() else None
 
     def save_episode(
@@ -270,6 +397,7 @@ class LeRobotDatasetStore:
         source_mode: str,
         frames: list[dict],
         video_frames_bgr: list[np.ndarray] | None = None,
+        scene_video_frames_bgr: list[np.ndarray] | None = None,
     ) -> dict:
         if len(frames) < 2:
             raise ValueError("Episode must contain at least 2 frames")
@@ -310,13 +438,29 @@ class LeRobotDatasetStore:
         pq.write_table(table, tmp_pq, compression="snappy")
         os.replace(tmp_pq, data_abs)
 
-        has_video = False
-        video_rel: str | None = None
+        has_wrist_video = False
+        wrist_video_rel: str | None = None
         if video_frames_bgr:
-            video_rel_candidate = self._video_rel(ep_idx)
-            if _encode_video_mp4(video_frames_bgr, self.root / video_rel_candidate, fps=fps):
-                has_video = True
-                video_rel = video_rel_candidate
+            cand = self._video_rel(ep_idx, VIDEO_KEY)
+            if _encode_video_mp4(video_frames_bgr, self.root / cand, fps=fps):
+                has_wrist_video = True
+                wrist_video_rel = cand
+
+        has_scene_video = False
+        scene_video_rel: str | None = None
+        if scene_video_frames_bgr:
+            cand = self._video_rel(ep_idx, SCENE_VIDEO_KEY)
+            if _encode_video_mp4(scene_video_frames_bgr, self.root / cand, fps=fps):
+                has_scene_video = True
+                scene_video_rel = cand
+
+        video_keys = []
+        if has_wrist_video:
+            video_keys.append(VIDEO_KEY)
+        if has_scene_video:
+            video_keys.append(SCENE_VIDEO_KEY)
+        has_video = bool(has_wrist_video or has_scene_video)
+        primary_video_rel = wrist_video_rel or scene_video_rel
 
         duration_s = float(frames[-1]["timestamp"])
         meta = {
@@ -331,9 +475,14 @@ class LeRobotDatasetStore:
             "duration_s": round(duration_s, 3),
             "source_mode": source_mode,
             "has_video": has_video,
-            "video_key": VIDEO_KEY if has_video else None,
+            "has_wrist_video": has_wrist_video,
+            "has_scene_video": has_scene_video,
+            "video_key": video_keys[0] if video_keys else None,
+            "video_keys": video_keys,
             "data_file": data_rel,
-            "video_file": video_rel,
+            "video_file": primary_video_rel,
+            "wrist_video_file": wrist_video_rel,
+            "scene_video_file": scene_video_rel,
             "created_at": time.time(),
         }
         with self._lock:
@@ -351,8 +500,6 @@ class LeRobotDatasetStore:
 
         table = pq.read_table(data_abs, columns=["timestamp", "observation.state", "action"])
         ts = np.asarray(table["timestamp"].to_pylist(), dtype=np.float64)
-        # Prefer recorded action targets (which track commanded trajectories cleanly);
-        # observation.state is identical for GUIDE demos shifted by 1 step.
         states = np.asarray(table["observation.state"].to_pylist(), dtype=np.float64)
         return LoadedTrajectory(
             episode_index=int(meta["episode_index"]),
@@ -373,8 +520,10 @@ class LeRobotDatasetStore:
             data_abs = self.root / str(ep["data_file"])
             if data_abs.is_file():
                 data_abs.unlink(missing_ok=True)
-            if ep.get("video_file"):
-                vid_abs = self.root / str(ep["video_file"])
-                if vid_abs.is_file():
-                    vid_abs.unlink(missing_ok=True)
+            for key in ("video_file", "wrist_video_file", "scene_video_file"):
+                rel = ep.get(key)
+                if rel:
+                    vid_abs = self.root / str(rel)
+                    if vid_abs.is_file():
+                        vid_abs.unlink(missing_ok=True)
             self._write_meta_locked()

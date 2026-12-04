@@ -555,6 +555,7 @@ export function ArmPage({
                   arm={arm}
                   isMock={isMock}
                   camera={camera}
+                  sceneCamera={sceneCamera}
                   recording={recording}
                   playback={playback}
                   onNotify={onNotify}

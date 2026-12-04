@@ -154,6 +154,8 @@ export interface RecordingState {
   arm: string | null;
   task: string;
   record_video: boolean;
+  record_wrist_video?: boolean;
+  record_scene_video?: boolean;
   fps: number;
   frames: number;
   duration_s: number;
@@ -185,7 +187,11 @@ export interface EpisodeMeta {
   duration_s: number;
   source_mode: string;
   has_video: boolean;
+  has_wrist_video?: boolean;
+  has_scene_video?: boolean;
   data_file: string;
   video_file: string | null;
+  wrist_video_file?: string | null;
+  scene_video_file?: string | null;
   created_at: number;
 }

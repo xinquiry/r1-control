@@ -80,7 +80,7 @@
   "recorder": {
     "title": "轨迹录制与回放",
     "taskPlaceholder": "任务描述（如：抓取方块放到托盘）",
-    "recordVideo": "录腕部相机",
+    "recordVideo": "同步录相机",
     "start": "开始录制",
     "stopSave": "停止并保存",
     "discard": "放弃录制",

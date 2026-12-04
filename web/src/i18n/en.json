@@ -80,7 +80,7 @@
   "recorder": {
     "title": "Trajectory Record & Replay",
     "taskPlaceholder": "Task label (e.g. pick cube and place in tray)",
-    "recordVideo": "Wrist Video",
+    "recordVideo": "Record Cameras",
     "start": "Record",
     "stopSave": "Stop & Save",
     "discard": "Discard",

@@ -24,6 +24,7 @@ interface Props {
   arm: ArmState;
   isMock: boolean;
   camera: CameraInfo | undefined;
+  sceneCamera?: CameraInfo | undefined;
   recording: RecordingState | null;
   playback: PlaybackState | null;
   onNotify: (msg: string) => void;
@@ -31,7 +32,15 @@ interface Props {
 
 const SPEED_PRESETS = [0.3, 0.5, 1.0, 1.5];
 
-export function TrajectoryCard({ arm, isMock, camera, recording, playback, onNotify }: Props) {
+export function TrajectoryCard({
+  arm,
+  isMock,
+  camera,
+  sceneCamera,
+  recording,
+  playback,
+  onNotify,
+}: Props) {
   const { t } = useTranslation();
   const [episodes, setEpisodes] = useState<EpisodeMeta[]>([]);
   const [taskInput, setTaskInput] = useState("");
@@ -40,6 +49,7 @@ export function TrajectoryCard({ arm, isMock, camera, recording, playback, onNot
   const [loop, setLoop] = useState(false);
   const [busy, setBusy] = useState(false);
   const [previewEp, setPreviewEp] = useState<EpisodeMeta | null>(null);
+  const [previewCam, setPreviewCam] = useState<"wrist" | "scene">("wrist");
 
   const reload = useCallback(async () => {
     try {
@@ -58,7 +68,9 @@ export function TrajectoryCard({ arm, isMock, camera, recording, playback, onNot
   const isRecAny = Boolean(recording?.recording);
   const isPlayThisArm = Boolean(playback?.active && playback.arm === arm.name);
   const isPlayAny = Boolean(playback?.active);
-  const hasCamera = Boolean(camera && camera.exists);
+  const hasWristCam = Boolean(camera && camera.exists);
+  const hasSceneCam = Boolean(sceneCamera && sceneCamera.exists);
+  const hasCamera = hasWristCam || hasSceneCam;
 
   const handleStartRec = async () => {
     setBusy(true);
@@ -333,20 +345,46 @@ export function TrajectoryCard({ arm, isMock, camera, recording, playback, onNot
       {/* Video Preview Inline Panel */}
       {previewEp && (
         <div className="rounded-xl border border-slate-300 dark:border-slate-700 bg-black overflow-hidden">
-          <div className="flex items-center justify-between px-2.5 py-1.5 bg-slate-900 text-slate-200 text-[11px]">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-slate-900 text-slate-200 text-[11px]">
             <span className="truncate font-medium">
               #{String(previewEp.episode_index).padStart(3, "0")} · {previewEp.task}
             </span>
-            <button
-              onClick={() => setPreviewEp(null)}
-              className="text-slate-400 hover:text-white transition"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {previewEp.has_wrist_video && previewEp.has_scene_video && (
+                <div className="inline-flex rounded bg-slate-800 p-0.5 text-[10px]">
+                  <button
+                    onClick={() => setPreviewCam("wrist")}
+                    className={`px-1.5 py-0.5 rounded transition ${
+                      previewCam === "wrist"
+                        ? "bg-sky-500 text-slate-950 font-semibold"
+                        : "text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    {t("view.tabWrist")}
+                  </button>
+                  <button
+                    onClick={() => setPreviewCam("scene")}
+                    className={`px-1.5 py-0.5 rounded transition ${
+                      previewCam === "scene"
+                        ? "bg-sky-500 text-slate-950 font-semibold"
+                        : "text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    {t("view.tabScene")}
+                  </button>
+                </div>
+              )}
+              <button
+                onClick={() => setPreviewEp(null)}
+                className="text-slate-400 hover:text-white transition"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
           <video
-            key={previewEp.episode_index}
-            src={`/api/recordings/${previewEp.episode_index}/video`}
+            key={`${previewEp.episode_index}-${previewCam}`}
+            src={`/api/recordings/${previewEp.episode_index}/video?camera=${previewCam}`}
             controls
             autoPlay
             className="w-full max-h-52 object-contain bg-black"
@@ -375,7 +413,7 @@ export function TrajectoryCard({ arm, isMock, camera, recording, playback, onNot
                   </span>
                   {ep.has_video && (
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-300 font-mono">
-                      MP4
+                      {ep.has_wrist_video && ep.has_scene_video ? "MP4 ×2" : "MP4"}
                     </span>
                   )}
                 </div>
@@ -387,7 +425,10 @@ export function TrajectoryCard({ arm, isMock, camera, recording, playback, onNot
               <div className="flex items-center gap-1 shrink-0">
                 {ep.has_video && (
                   <button
-                    onClick={() => setPreviewEp(ep)}
+                    onClick={() => {
+                      setPreviewCam(ep.has_wrist_video ? "wrist" : "scene");
+                      setPreviewEp(ep);
+                    }}
                     title={t("recorder.previewVideo")}
                     className="p-1.5 rounded-md bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition"
                   >

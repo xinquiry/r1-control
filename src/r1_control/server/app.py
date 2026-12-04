@@ -598,9 +598,16 @@ def create_app(manager: ArmManager) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.get("/api/recordings/stats")
+    async def get_recording_stats():
+        return {"root": str(rec_store.root), "stats": rec_store.get_stats()}
+
     @app.get("/api/recordings/{episode_index}/video")
-    async def get_recording_video(episode_index: int):
-        vid = rec_store.video_path(episode_index)
+    async def get_recording_video(
+        episode_index: int,
+        camera: Literal["wrist", "scene"] | None = None,
+    ):
+        vid = rec_store.video_path(episode_index, camera=camera)
         if vid is None:
             raise HTTPException(status_code=404, detail="No video recorded for this episode")
         return FileResponse(vid, media_type="video/mp4")
