@@ -184,3 +184,64 @@ def test_soft_landing_disconnect_and_estop_abort():
         assert ctrl.mode == ControlMode.IDLE
     finally:
         ctrl.disconnect(graceful=False)
+
+
+def test_gripper_compliance_leash_grasp_detection_and_thermal_isolation():
+    """Blocked gripper must cap squeeze/torque, detect grasp, and isolate thermal faults from arm."""
+    cfg = load_config()
+
+    class BlockedGripperBus(MockBus):
+        def __init__(self, c):
+            super().__init__(c, initial_gripper_q=3.5)
+            self.object_stop_q = 2.5  # rigid block stops fingers at ~48% opening
+            self.fake_temp = 32
+
+        def step(self, arm_cmds, gripper_cmd=None):
+            super().step(arm_cmds, gripper_cmd)
+            with self._lock:
+                if self._grip_q < self.object_stop_q:
+                    self._grip_q = self.object_stop_q
+                    self._grip_dq = 0.0
+                if gripper_cmd is not None and gripper_cmd.mode == 1:
+                    self._grip_tau = float(gripper_cmd.kp) * (float(gripper_cmd.q) - self._grip_q)
+
+        def snapshot(self):
+            snap = super().snapshot()
+            if snap.gripper is not None:
+                snap.gripper.temp_driver = self.fake_temp
+                snap.gripper.temp_winding = self.fake_temp
+            return snap
+
+    bus_holder: list[BlockedGripperBus] = []
+
+    def make_bus(c):
+        b = BlockedGripperBus(c)
+        bus_holder.append(b)
+        return b
+
+    ctrl = ArmController(cfg.get_arm("arm4"), bus_factory=make_bus)
+    try:
+        ctrl.connect()
+        ctrl.set_mode(ControlMode.HOLD)
+        ctrl.set_gripper_force(0.4)  # gentle mode -> eff_squeeze = 0.14 rad
+        ctrl.set_gripper_opening(0.0)
+        time.sleep(0.9)
+
+        st = ctrl.state_dict()
+        g = st["gripper"]
+        assert g["grasping"] is True
+        assert g["torque_limited"] is True
+        # Commanded q must be leashed close to object_stop_q (never wind down to 0.10 rad)
+        with ctrl._lock:
+            assert abs(ctrl._gripper_q_cmd - 2.5) <= 0.20
+
+        # Simulate gripper over-temperature: MUST release gripper only, arm stays in HOLD!
+        bus_holder[0].fake_temp = 62
+        time.sleep(0.08)
+        st_hot = ctrl.state_dict()
+        assert st_hot["mode"] == "hold"
+        assert all(j["mode"] == 1 for j in st_hot["joints"])
+        assert st_hot["gripper"]["active"] is False
+        assert st_hot["gripper"]["fault"] is not None
+    finally:
+        ctrl.disconnect(graceful=False)

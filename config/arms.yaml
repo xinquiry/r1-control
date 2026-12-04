@@ -51,6 +51,11 @@ defaults:
     kd: 0.05
     max_speed_rad_s: 2.5
     max_tracking_error_rad: 0.8
+    # Grasping compliance & thermal protection (prevents crushing objects or overheating M4010).
+    max_squeeze_rad: 0.35
+    max_torque_nm: 1.8
+    force_scale: 0.7
+    max_temperature_c: 58
   # Approximate Dex1-1 mass & CoM in Link7 frame for gravity compensation.
   payload:
     mass_kg: 0.365

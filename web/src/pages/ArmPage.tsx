@@ -490,6 +490,7 @@ export function ArmPage({
                   gripper={arm.gripper}
                   connected={arm.connected}
                   onSetOpening={(opening) => send({ type: "gripper", arm: arm.name, opening })}
+                  onSetForce={(force_scale) => send({ type: "gripper", arm: arm.name, force_scale })}
                   onStop={() => send({ type: "gripper", arm: arm.name, stop: true })}
                 />
               </CardShell>

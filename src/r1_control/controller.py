@@ -111,6 +111,11 @@ class ArmController:
         self._gripper_wrap_offset = 0.0
         self._gripper_q_cmd = config.gripper.open_rad
         self._gripper_q_goal = config.gripper.open_rad
+        self._gripper_force_scale = float(np.clip(config.gripper.force_scale, 0.25, 1.0))
+        self._gripper_grasping = False
+        self._gripper_torque_limited = False
+        self._gripper_stall_s = 0.0
+        self._gripper_fault: str | None = None
 
         # Runtime adjustable tuning & live safety flags
         self._speed_scale = 0.5  # scales max_joint_speed_rad_s in (0.05 .. 1.0)
@@ -187,6 +192,10 @@ class ArmController:
             self._settle_done_evt.set()
             self._gripper_detected = bool(snap.gripper_ready)
             self._gripper_active = False
+            self._gripper_grasping = False
+            self._gripper_torque_limited = False
+            self._gripper_stall_s = 0.0
+            self._gripper_fault = None
             self._gripper_wrap_offset = 0.0
             if snap.gripper is not None and snap.gripper_ready:
                 gq = float(snap.gripper.q)
@@ -461,6 +470,7 @@ class ArmController:
             assert self._bus is not None
             self._bus.clear_faults()
             self._fault_reason = None
+            self._gripper_fault = None
             if self._mode == ControlMode.FAULT:
                 self._mode = ControlMode.IDLE
             return self.state_dict()
@@ -607,6 +617,17 @@ class ArmController:
             self._require_connected_locked()
             if not gcfg.enabled:
                 raise RuntimeError(f"{self.name}: gripper is disabled in config")
+            if self._gripper_fault is not None:
+                # Allow recovery once gripper has cooled down and cleared error code
+                gfb = self._snapshot.gripper if self._snapshot else None
+                if (
+                    gfb is not None
+                    and gfb.error_code == 0
+                    and gfb.max_temp <= gcfg.max_temperature_c - 3
+                ):
+                    self._gripper_fault = None
+                else:
+                    raise RuntimeError(f"{self.name}: {self._gripper_fault}")
             if (
                 self._snapshot
                 and self._snapshot.gripper
@@ -618,9 +639,18 @@ class ArmController:
             self._gripper_active = True
             return self.state_dict()
 
+    def set_gripper_force(self, force_scale: float) -> dict:
+        """Set Dex1 gripper grasping force scale in [0.25 .. 1.0] (gentle / standard / firm)."""
+        with self._lock:
+            self._gripper_force_scale = float(np.clip(force_scale, 0.25, 1.0))
+            return self.state_dict()
+
     def stop_gripper(self) -> dict:
         with self._lock:
             self._gripper_active = False
+            self._gripper_grasping = False
+            self._gripper_torque_limited = False
+            self._gripper_stall_s = 0.0
             return self.state_dict()
 
     def _require_connected_locked(self) -> None:
@@ -921,14 +951,78 @@ class ArmController:
                         for i in range(7)
                     ]
 
-            # Compute gripper command
+            # Compute gripper command with compliance squeeze leash, torque cap, and thermal guard
             gripper_cmd: MotorCommand | None = None
             if self.config.gripper.enabled and self._gripper_detected:
-                if self._gripper_active and mode not in (ControlMode.FAULT, ControlMode.SETTLING):
-                    gcfg = self.config.gripper
+                gcfg = self.config.gripper
+                gfb = snap.gripper
+                # Independent gripper thermal & error-code guard: releases ONLY the gripper
+                # without ever cutting power to a lifted arm.
+                if gfb is not None and gfb.ready:
+                    if gfb.error_code != 0:
+                        self._gripper_active = False
+                        self._gripper_grasping = False
+                        self._gripper_torque_limited = False
+                        self._gripper_stall_s = 0.0
+                        self._gripper_fault = f"Gripper hardware error 0x{gfb.error_code:x}"
+                    elif gfb.max_temp > gcfg.max_temperature_c:
+                        self._gripper_active = False
+                        self._gripper_grasping = False
+                        self._gripper_torque_limited = False
+                        self._gripper_stall_s = 0.0
+                        self._gripper_fault = f"Gripper over-temperature ({gfb.max_temp} C > {gcfg.max_temperature_c} C)"
+
+                if (
+                    self._gripper_active
+                    and self._gripper_fault is None
+                    and mode not in (ControlMode.FAULT, ControlMode.SETTLING)
+                ):
                     g_step = gcfg.max_speed_rad_s * dt
                     g_delta = self._gripper_q_goal - self._gripper_q_cmd
                     self._gripper_q_cmd += float(np.clip(g_delta, -g_step, g_step))
+
+                    torque_limited = False
+                    if gfb is not None and gfb.ready:
+                        eff_squeeze = max(0.08, gcfg.max_squeeze_rad * self._gripper_force_scale)
+                        eff_max_tau = max(0.4, gcfg.max_torque_nm * self._gripper_force_scale)
+                        # Compliance squeeze leash: never let q_cmd run more than eff_squeeze
+                        # past measured position, preventing stall windup and object crushing.
+                        lo_leash = float(gfb.q) - eff_squeeze
+                        hi_leash = float(gfb.q) + eff_squeeze
+                        if self._gripper_q_cmd < lo_leash:
+                            self._gripper_q_cmd = lo_leash
+                            torque_limited = True
+                        elif self._gripper_q_cmd > hi_leash:
+                            self._gripper_q_cmd = hi_leash
+                            torque_limited = True
+
+                        # Closed-loop torque cap: gently ease back if measured torque exceeds limit.
+                        if abs(float(gfb.tau)) > eff_max_tau:
+                            torque_limited = True
+                            err_q = self._gripper_q_cmd - float(gfb.q)
+                            backoff = min(abs(err_q), 0.6 * dt)
+                            if err_q < 0.0:
+                                self._gripper_q_cmd += backoff
+                            elif err_q > 0.0:
+                                self._gripper_q_cmd -= backoff
+
+                        # Grasp detection: closing stalled above fully closed with active squeeze/torque.
+                        logical_q = float(gfb.q) - self._gripper_wrap_offset
+                        closing = self._gripper_q_goal < float(gfb.q) - 0.12
+                        stalled = abs(float(gfb.dq)) < 0.08
+                        has_object_gap = logical_q > gcfg.closed_rad + 0.12
+                        loaded = (float(gfb.q) - self._gripper_q_cmd >= eff_squeeze * 0.7) or (
+                            abs(float(gfb.tau)) >= eff_max_tau * 0.45
+                        )
+                        if closing and stalled and has_object_gap and loaded:
+                            self._gripper_stall_s += dt
+                            if self._gripper_stall_s >= 0.15:
+                                self._gripper_grasping = True
+                        else:
+                            self._gripper_stall_s = 0.0
+                            self._gripper_grasping = False
+
+                    self._gripper_torque_limited = torque_limited
                     gripper_cmd = MotorCommand(
                         q=float(self._gripper_q_cmd),
                         dq=0.0,
@@ -939,6 +1033,9 @@ class ArmController:
                         timeout=False,
                     )
                 else:
+                    self._gripper_grasping = False
+                    self._gripper_torque_limited = False
+                    self._gripper_stall_s = 0.0
                     gripper_cmd = MotorCommand(mode=0)
 
         # Perform serial I/O outside Python lock
@@ -984,6 +1081,10 @@ class ArmController:
                     "wrap_offset_rad": round(self._gripper_wrap_offset, 4),
                     "opening": round(opening, 4),
                     "goal_opening": round(goal_opening, 4),
+                    "force_scale": round(self._gripper_force_scale, 2),
+                    "grasping": self._gripper_grasping,
+                    "torque_limited": self._gripper_torque_limited,
+                    "fault": self._gripper_fault,
                     "tau_nm": round(gfb.tau, 4),
                     "temp_c": gfb.max_temp,
                     "mode": gfb.mode,

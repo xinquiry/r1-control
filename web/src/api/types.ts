@@ -30,6 +30,10 @@ export interface GripperState {
   wrap_offset_rad?: number;
   opening: number;
   goal_opening: number;
+  force_scale?: number;
+  grasping?: boolean;
+  torque_limited?: boolean;
+  fault?: string | null;
   tau_nm: number;
   temp_c: number;
   mode: number;

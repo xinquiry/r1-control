@@ -88,6 +88,7 @@ class CartesianTargetRequest(BaseModel):
 
 class GripperRequest(BaseModel):
     opening: float | None = Field(default=None, ge=0.0, le=1.0)
+    force_scale: float | None = Field(default=None, ge=0.25, le=1.0)
     stop: bool = False
 
 
@@ -414,11 +415,15 @@ def create_app(manager: ArmManager) -> FastAPI:
     async def set_gripper(name: str, req: GripperRequest):
         ctrl = _get_arm_or_404(manager, name)
         try:
+            if req.force_scale is not None:
+                ctrl.set_gripper_force(req.force_scale)
             if req.stop:
                 return ctrl.stop_gripper()
-            if req.opening is None:
-                raise ValueError("Provide opening (0..1) or stop=true")
-            return ctrl.set_gripper_opening(req.opening)
+            if req.opening is not None:
+                return ctrl.set_gripper_opening(req.opening)
+            if req.force_scale is not None:
+                return ctrl.state_dict()
+            raise ValueError("Provide opening (0..1), force_scale (0.25..1.0), or stop=true")
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -591,6 +596,8 @@ def create_app(manager: ArmManager) -> FastAPI:
                     if q_deg and len(q_deg) == 7 and ctrl.mode == ControlMode.JOINT:
                         ctrl.set_joint_target([math.radians(v) for v in q_deg])
                 elif msg_type == "gripper":
+                    if "force_scale" in msg:
+                        ctrl.set_gripper_force(float(msg["force_scale"]))
                     if msg.get("stop"):
                         ctrl.stop_gripper()
                     elif "opening" in msg:

@@ -148,7 +148,15 @@
     "half": "Half",
     "close": "Close",
     "brake": "Brake",
-    "notDetected": "No gripper feedback detected"
+    "notDetected": "No gripper feedback detected",
+    "grasping": "Object Grasped",
+    "forceLimited": "Force Limited",
+    "forceLimit": "Grasp Force Limit",
+    "force": {
+      "gentle": "Gentle",
+      "standard": "Standard",
+      "firm": "Firm"
+    }
   },
   "safety": {
     "nominal": "Nominal",

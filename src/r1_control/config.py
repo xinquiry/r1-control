@@ -24,6 +24,10 @@ class GripperConfig(BaseModel):
     kd: float = 0.05
     max_speed_rad_s: float = 2.5
     max_tracking_error_rad: float = 0.8
+    max_squeeze_rad: float = 0.35
+    max_torque_nm: float = 1.8
+    force_scale: float = 0.7
+    max_temperature_c: int = 58
 
 
 class PayloadConfig(BaseModel):

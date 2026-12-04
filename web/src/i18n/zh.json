@@ -148,7 +148,15 @@
     "half": "半开",
     "close": "闭合",
     "brake": "制动",
-    "notDetected": "未检测到夹爪反馈"
+    "notDetected": "未检测到夹爪反馈",
+    "grasping": "已夹持物体",
+    "forceLimited": "力矩限幅保护中",
+    "forceLimit": "夹持力度上限",
+    "force": {
+      "gentle": "轻柔",
+      "standard": "标准",
+      "firm": "紧固"
+    }
   },
   "safety": {
     "nominal": "安全正常",
