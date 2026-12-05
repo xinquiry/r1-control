@@ -369,11 +369,12 @@ class Pi05RolloutClient:
                 n_exec = end_idx - start_offset
                 prefetch_trigger = start_offset + max(1, n_exec // 2)
 
+                h50_gmin = float(actions[start_offset:, 7].min())
                 print(
                     f"[chunk #{chunk_idx:02d} | t={time.monotonic()-start_wall:5.1f}s | "
                     f"rtt={rtt_ms:4.0f}ms (srv={srv_ms:4.0f}ms) | "
-                    f"dq0={jump_rad:.3f}rad | grip={state_vec[7]:.2f}->{actions[end_idx-1,7]:.2f} | "
-                    f"steps {start_offset}..{end_idx-1}/{len(actions)}]"
+                    f"dq0={jump_rad:.3f}rad | grip={state_vec[7]:.2f}->{actions[end_idx-1,7]:.2f} "
+                    f"(h50_min={h50_gmin:.2f}) | steps {start_offset}..{end_idx-1}/{len(actions)}]"
                 )
                 self._log(
                     {

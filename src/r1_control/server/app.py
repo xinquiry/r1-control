@@ -20,6 +20,7 @@ from ..config import repo_root
 from ..controller import ControlMode
 from ..gamepad import HostGamepadService
 from ..manager import ArmManager
+from ..policy import Pi05PolicyRunner
 from ..poses import PoseStore
 from ..recording import LeRobotDatasetStore, TrajectoryPlayer, TrajectoryRecorder
 
@@ -149,6 +150,23 @@ class PlaybackControlRequest(BaseModel):
     loop: bool | None = None
 
 
+class PolicyHealthRequest(BaseModel):
+    policy_url: str | None = None
+
+
+class PolicyStartRequest(BaseModel):
+    arm: str
+    prompt: str | None = None
+    policy_url: str | None = None
+    exec_steps: int = Field(default=28, ge=1, le=50)
+    speed_scale: float = Field(default=1.0, ge=0.1, le=1.0)
+    max_duration_s: float = Field(default=65.0, ge=5.0, le=300.0)
+    max_jump_rad: float = Field(default=0.50, ge=0.1, le=2.0)
+    fps: float = Field(default=30.0, ge=5.0, le=60.0)
+    reset_home: bool = True
+    record_video: bool = True
+
+
 def _get_arm_or_404(manager: ArmManager, name: str):
     try:
         return manager.get(name)
@@ -170,6 +188,7 @@ def create_app(manager: ArmManager) -> FastAPI:
     rec_store = LeRobotDatasetStore(manager.config.recordings_dir, default_fps=30)
     recorder = TrajectoryRecorder(manager, cameras, rec_store, poses=poses, fps=30)
     player = TrajectoryPlayer(manager, rec_store)
+    policy = Pi05PolicyRunner(manager, cameras, poses=poses, recorder=recorder)
     host_gamepad = HostGamepadService(manager, recorder=recorder)
 
     def _auto_save_last(ctrl) -> None:
@@ -189,6 +208,7 @@ def create_app(manager: ArmManager) -> FastAPI:
         try:
             yield
         finally:
+            policy.stop()
             player.stop()
             recorder.stop(discard=True)
             host_gamepad.stop()
@@ -361,6 +381,7 @@ def create_app(manager: ArmManager) -> FastAPI:
     async def switch_backend(req: BackendModeRequest):
         target_mock = req.mode == "sim"
         try:
+            policy.stop()
             player.stop()
             recorder.stop(discard=True)
             host_gamepad.configure(unbind=True)
@@ -389,6 +410,8 @@ def create_app(manager: ArmManager) -> FastAPI:
     @app.post("/api/arms/{name}/disconnect")
     async def disconnect_arm(name: str):
         ctrl = _get_arm_or_404(manager, name)
+        if policy.state_dict()["arm"] == name:
+            policy.stop()
         if player.state_dict()["arm"] == name:
             player.stop()
         if recorder.state_dict()["arm"] == name:
@@ -566,9 +589,49 @@ def create_app(manager: ArmManager) -> FastAPI:
 
     @app.post("/api/estop")
     async def estop():
+        policy.stop()
         player.stop()
         recorder.cancel_workflow()
         return {"arms": manager.estop_all("Web UI E-STOP")}
+
+    @app.get("/api/policy/status")
+    async def get_policy_status():
+        return policy.state_dict()
+
+    @app.post("/api/policy/health")
+    async def check_policy_health(req: PolicyHealthRequest | None = None):
+        url = req.policy_url if req is not None else None
+        try:
+            return await asyncio.to_thread(policy.check_health, url)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/policy/start")
+    async def start_policy(req: PolicyStartRequest):
+        _get_arm_or_404(manager, req.arm)
+        if player.state_dict()["active"]:
+            raise HTTPException(status_code=400, detail="Stop playback before starting Pi0.5")
+        if recorder.state_dict()["recording"]:
+            raise HTTPException(status_code=400, detail="Stop active recording before starting Pi0.5")
+        try:
+            return policy.start(
+                req.arm,
+                prompt=req.prompt,
+                policy_url=req.policy_url,
+                exec_steps=req.exec_steps,
+                speed_scale=req.speed_scale,
+                max_duration_s=req.max_duration_s,
+                max_jump_rad=req.max_jump_rad,
+                fps=req.fps,
+                reset_home=req.reset_home,
+                record_video=req.record_video,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/policy/stop")
+    async def stop_policy():
+        return await asyncio.to_thread(policy.stop)
 
     @app.get("/api/recordings")
     async def list_recordings(arm: str | None = None):
@@ -680,6 +743,7 @@ def create_app(manager: ArmManager) -> FastAPI:
                             "host_gamepad": host_gamepad.state_dict(),
                             "recording": recorder.state_dict(),
                             "playback": player.state_dict(),
+                            "policy": policy.state_dict(),
                         }
                     )
                     await asyncio.sleep(0.05)  # 20 Hz UI telemetry
@@ -692,6 +756,7 @@ def create_app(manager: ArmManager) -> FastAPI:
                 msg = await ws.receive_json()
                 msg_type = msg.get("type")
                 if msg_type == "estop":
+                    policy.stop()
                     player.stop()
                     manager.estop_all("WebSocket E-STOP")
                     continue

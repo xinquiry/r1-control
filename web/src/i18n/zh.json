@@ -196,5 +196,29 @@
     "colTemp": "温度",
     "colMode": "模式",
     "colErr": "错误码"
+  },
+  "policy": {
+    "title": "Pi0.5 VLA 自主策略",
+    "keyReady": "INF_API_KEY 已就绪",
+    "keyMissing": "未配置 INF_API_KEY",
+    "checkHealth": "检查服务",
+    "checking": "检查中...",
+    "endpoint": "推理服务地址",
+    "prompt": "任务指令 (Prompt)",
+    "execSteps": "每块步数 k",
+    "speed": "速度倍率",
+    "maxDuration": "最长时长 (s)",
+    "resetHome": "启动前归位 (home)",
+    "recordVideo": "同步录双目视频",
+    "start": "启动 Pi0.5 闭环",
+    "stop": "停止并悬停 (HOLD)",
+    "phaseIdle": "待机",
+    "phaseHoming": "正在归位...",
+    "phaseRunning": "闭环运行中",
+    "phaseStopping": "正在停止...",
+    "needConnect": "请先连接机械臂再启动 Pi0.5",
+    "needKey": "请在 ThinkPad 启动 r1 serve 前通过环境变量导出 INF_API_KEY",
+    "started": "已启动 Pi0.5 真机闭环",
+    "stopped": "已停止 Pi0.5 并切至 HOLD 悬停"
   }
 }

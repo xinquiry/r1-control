@@ -16,6 +16,7 @@ import {
   RotateCcw,
   ShieldOff,
   Sliders,
+  Sparkles,
 } from "lucide-react";
 import { useState } from "react";
 import { GridLayout, type Layout, useContainerWidth } from "react-grid-layout";
@@ -27,12 +28,14 @@ import type {
   ControlMode,
   HostGamepadState,
   PlaybackState,
+  PolicyState,
   RecordingState,
 } from "../api/types";
 import { ArmView3D } from "../components/ArmView3D";
 import { CameraView, type CameraViewMode } from "../components/CameraView";
 import { GripperCard } from "../components/GripperCard";
 import { JointControlPanel } from "../components/JointControlPanel";
+import { PolicyCard } from "../components/PolicyCard";
 import { PoseCard } from "../components/PoseCard";
 import { TelemetryBar } from "../components/TelemetryBar";
 import { TrajectoryCard } from "../components/TrajectoryCard";
@@ -48,6 +51,7 @@ interface Props {
   hostGamepad: HostGamepadState | null;
   recording: RecordingState | null;
   playback: PlaybackState | null;
+  policy: PolicyState | null;
   send: (payload: Record<string, unknown>) => void;
   onBack: () => void;
   onEstop: () => void;
@@ -62,16 +66,17 @@ const MODES: Array<Exclude<ControlMode, "disconnected" | "fault" | "settling">> 
   "joint",
 ];
 
-const LAYOUT_STORAGE_KEY = "r1_workspace_layout_v3";
+const LAYOUT_STORAGE_KEY = "r1_workspace_layout_v4";
 
 const DEFAULT_LAYOUT: Layout = [
   { i: "urdf3d", x: 0, y: 0, w: 6, h: 9, minW: 4, minH: 6 },
   { i: "camera", x: 0, y: 9, w: 6, h: 6, minW: 3, minH: 4 },
   { i: "teleop", x: 6, y: 0, w: 6, h: 10, minW: 4, minH: 7 },
   { i: "gripper", x: 6, y: 10, w: 6, h: 5, minW: 4, minH: 4 },
-  { i: "poses", x: 0, y: 15, w: 5, h: 7, minW: 4, minH: 5 },
-  { i: "trajectory", x: 5, y: 15, w: 7, h: 7, minW: 4, minH: 5 },
-  { i: "telemetry", x: 0, y: 22, w: 12, h: 6, minW: 5, minH: 4 },
+  { i: "policy", x: 0, y: 15, w: 6, h: 7, minW: 4, minH: 6 },
+  { i: "trajectory", x: 6, y: 15, w: 6, h: 7, minW: 4, minH: 5 },
+  { i: "poses", x: 0, y: 22, w: 5, h: 6, minW: 4, minH: 5 },
+  { i: "telemetry", x: 5, y: 22, w: 7, h: 6, minW: 5, minH: 4 },
 ];
 
 function loadSavedLayout(): Layout {
@@ -125,6 +130,7 @@ export function ArmPage({
   hostGamepad,
   recording,
   playback,
+  policy,
   send,
   onBack,
   onEstop,
@@ -529,6 +535,20 @@ export function ArmPage({
                   onSetForce={(force_scale) => send({ type: "gripper", arm: arm.name, force_scale })}
                   onStop={() => send({ type: "gripper", arm: arm.name, stop: true })}
                 />
+              </CardShell>
+            </div>
+
+            <div key="policy">
+              <CardShell
+                title={t("policy.title")}
+                icon={<Sparkles className="w-3.5 h-3.5 text-indigo-500" />}
+                right={
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+                    VLA 30Hz
+                  </span>
+                }
+              >
+                <PolicyCard arm={arm} policy={policy} onNotify={onNotify} />
               </CardShell>
             </div>
 

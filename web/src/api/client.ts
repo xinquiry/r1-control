@@ -6,6 +6,7 @@ import type {
   EpisodeMeta,
   HostGamepadState,
   PlaybackState,
+  PolicyState,
   RecordingState,
 } from "./types";
 
@@ -63,6 +64,7 @@ export function useRobotSocket() {
   const [hostGamepad, setHostGamepad] = useState<HostGamepadState | null>(null);
   const [recording, setRecording] = useState<RecordingState | null>(null);
   const [playback, setPlayback] = useState<PlaybackState | null>(null);
+  const [policy, setPolicy] = useState<PolicyState | null>(null);
   const [isMock, setIsMock] = useState<boolean>(true);
   const [nativeAvailable, setNativeAvailable] = useState<boolean>(false);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
@@ -98,6 +100,7 @@ export function useRobotSocket() {
             if (msg.host_gamepad) setHostGamepad(msg.host_gamepad as HostGamepadState);
             if (msg.recording) setRecording(msg.recording as RecordingState);
             if (msg.playback) setPlayback(msg.playback as PlaybackState);
+            if (msg.policy) setPolicy(msg.policy as PolicyState);
           }
         } catch {
           // ignore malformed frames
@@ -120,5 +123,5 @@ export function useRobotSocket() {
     }
   }, []);
 
-  return { arms, hostGamepad, recording, playback, isMock, nativeAvailable, wsConnected, send };
+  return { arms, hostGamepad, recording, playback, policy, isMock, nativeAvailable, wsConnected, send };
 }

@@ -201,3 +201,29 @@ export interface EpisodeMeta {
   scene_video_file?: string | null;
   created_at: number;
 }
+
+export interface PolicyState {
+  active: boolean;
+  phase: "idle" | "homing" | "running" | "stopping";
+  arm: string | null;
+  policy_url: string;
+  prompt: string;
+  api_key_configured: boolean;
+  exec_steps: number;
+  speed_scale: number;
+  max_duration_s: number;
+  max_jump_rad: number;
+  fps: number;
+  reset_home: boolean;
+  record_video: boolean;
+  chunk: number;
+  steps: number;
+  elapsed_s: number;
+  last_rtt_ms: number | null;
+  last_srv_ms: number | null;
+  last_dq0_rad: number | null;
+  last_grip: number | null;
+  ckpt_name: string | null;
+  error: string | null;
+  last_episode?: EpisodeMeta | null;
+}

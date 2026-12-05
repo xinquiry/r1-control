@@ -196,5 +196,29 @@
     "colTemp": "Temp",
     "colMode": "Mode",
     "colErr": "Error"
+  },
+  "policy": {
+    "title": "Pi0.5 VLA Policy",
+    "keyReady": "INF_API_KEY ready",
+    "keyMissing": "INF_API_KEY missing",
+    "checkHealth": "Health",
+    "checking": "Checking...",
+    "endpoint": "Inference Endpoint",
+    "prompt": "Task Prompt",
+    "execSteps": "Steps k",
+    "speed": "Speed",
+    "maxDuration": "Max (s)",
+    "resetHome": "Home before start",
+    "recordVideo": "Record dual video",
+    "start": "Start Pi0.5 Rollout",
+    "stop": "Stop & HOLD",
+    "phaseIdle": "Idle",
+    "phaseHoming": "Homing...",
+    "phaseRunning": "Running",
+    "phaseStopping": "Stopping...",
+    "needConnect": "Connect the arm before starting Pi0.5",
+    "needKey": "Export INF_API_KEY in the server environment before launching r1 serve",
+    "started": "Pi0.5 rollout started",
+    "stopped": "Pi0.5 stopped (arm switched to HOLD)"
   }
 }
