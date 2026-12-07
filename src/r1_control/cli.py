@@ -122,9 +122,14 @@ def _cmd_build_native(args) -> int:
 
 
 def _cmd_mcp(args) -> int:
-    from .mcp_server import create_mcp_server
+    from .mcp_server import create_mcp_server, export_tool_schemas
 
-    server = create_mcp_server(base_url=args.server_url)
+    if args.dump_schemas:
+        bundle = export_tool_schemas(profile=args.profile, schema_format=args.schema_format)
+        print(json.dumps(bundle, indent=2, ensure_ascii=False))
+        return 0
+
+    server = create_mcp_server(base_url=args.server_url, profile=args.profile)
     if args.transport == "stdio":
         server.run(transport="stdio")
     else:
@@ -170,6 +175,23 @@ def main(argv: list[str] | None = None) -> int:
         "--server-url",
         default="http://127.0.0.1:8090",
         help="Running r1 serve base URL (default: http://127.0.0.1:8090)",
+    )
+    p_mcp.add_argument(
+        "--profile",
+        choices=["route2", "route3"],
+        default="route2",
+        help="MCP tool profile: route2 (pure VLM, no VLA tools, default) or route3 (with System 1 VLA tools)",
+    )
+    p_mcp.add_argument(
+        "--dump-schemas",
+        action="store_true",
+        help="Print exact JSON tool schemas and instructions for training/eval alignment, then exit",
+    )
+    p_mcp.add_argument(
+        "--schema-format",
+        choices=["mcp", "openai"],
+        default="mcp",
+        help="Output schema format for --dump-schemas (default: mcp)",
     )
     p_mcp.add_argument(
         "--transport",

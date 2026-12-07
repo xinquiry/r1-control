@@ -18,6 +18,23 @@ from .config import ArmConfig
 JOINT_NAMES = ("J1", "J2", "J3", "J4", "J5", "J6", "J7")
 LINK_NAMES = ("base_link", "Link1", "Link2", "Link3", "Link4", "Link5", "Link6", "Link7", "tcp")
 
+# Proper SO(3) rotation (det=+1) mapping the intuitive right-handed gripper/wrist-camera frame
+# (+X = forward along Dex1 fingers / TCP -Y, +Y = left in wrist image / TCP -X, +Z = up / TCP -Z)
+# into the URDF `tcp` frame. Symmetric orthogonal: R == R.T == R^-1.
+TCP_FROM_GRIPPER_ROT = np.array(
+    [
+        [0.0, -1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0],
+    ],
+    dtype=float,
+)
+
+
+def gripper_frame_rotation(tcp_rot_in_base: np.ndarray) -> np.ndarray:
+    """Return 3x3 rotation matrix whose columns are gripper (+X forward, +Y left, +Z up) in base_link."""
+    return np.asarray(tcp_rot_in_base, dtype=float) @ TCP_FROM_GRIPPER_ROT
+
 
 @dataclass(slots=True)
 class FKResult:

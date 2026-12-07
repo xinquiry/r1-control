@@ -15,7 +15,7 @@ import pinocchio as pin
 
 from .bus import ArmBus, BusSnapshot, MockBus, MotorCommand, NativeBus
 from .config import ArmConfig
-from .kinematics import ArmKinematics, FKResult
+from .kinematics import ArmKinematics, FKResult, gripper_frame_rotation
 
 
 class ControlMode(StrEnum):
@@ -595,15 +595,30 @@ class ArmController:
         self,
         dxyz_m: Sequence[float] = (0.0, 0.0, 0.0),
         drpy_rad: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        frame: str = "base",
     ) -> dict:
+        if frame not in ("base", "tcp", "gripper"):
+            raise ValueError(f"Unsupported frame '{frame}' (expected 'base', 'tcp', or 'gripper')")
         with self._lock:
             self._require_connected_locked()
             if self._mode != ControlMode.CARTESIAN:
                 return self.state_dict()
-            self._cart_pos = self._cart_pos + np.asarray(dxyz_m, dtype=float)
+            dv = np.asarray(dxyz_m, dtype=float)
             dr = np.asarray(drpy_rad, dtype=float)
-            if np.linalg.norm(dr) > 0.0:
-                self._cart_rot = pin.exp3(dr) @ self._cart_rot
+            if frame == "base":
+                self._cart_pos = self._cart_pos + dv
+                if np.linalg.norm(dr) > 0.0:
+                    self._cart_rot = pin.exp3(dr) @ self._cart_rot
+            elif frame == "tcp":
+                self._cart_pos = self._cart_pos + self._cart_rot @ dv
+                if np.linalg.norm(dr) > 0.0:
+                    self._cart_rot = self._cart_rot @ pin.exp3(dr)
+            else:  # frame == "gripper"
+                r_grip = gripper_frame_rotation(self._cart_rot)
+                self._cart_pos = self._cart_pos + r_grip @ dv
+                if np.linalg.norm(dr) > 0.0:
+                    self._cart_rot = pin.exp3(r_grip @ dr) @ self._cart_rot
             self._cart_vel[:] = 0.0
             self._vel_teleop_active = False
             self._was_translating = False

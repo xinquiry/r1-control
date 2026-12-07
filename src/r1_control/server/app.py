@@ -92,6 +92,7 @@ class CartesianDeltaRequest(BaseModel):
     drpy_deg: list[float] = Field(
         default_factory=lambda: [0.0, 0.0, 0.0], min_length=3, max_length=3
     )
+    frame: Literal["base", "tcp", "gripper"] = "base"
 
 
 class GripperRequest(BaseModel):
@@ -520,7 +521,11 @@ def create_app(manager: ArmManager) -> FastAPI:
     async def jog_cartesian_delta(name: str, req: CartesianDeltaRequest):
         ctrl = _get_arm_or_404(manager, name)
         try:
-            return ctrl.jog_cartesian_delta(req.dxyz_m, [math.radians(v) for v in req.drpy_deg])
+            return ctrl.jog_cartesian_delta(
+                req.dxyz_m,
+                [math.radians(v) for v in req.drpy_deg],
+                frame=req.frame,
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

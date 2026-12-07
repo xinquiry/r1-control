@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 
 import pytest
 from fastapi.testclient import TestClient
 
 from r1_control.config import load_config
 from r1_control.manager import ArmManager
-from r1_control.mcp_server import create_mcp_server
+from r1_control.mcp_server import create_mcp_server, export_tool_schemas
 from r1_control.server import create_app
 
 
@@ -47,7 +48,7 @@ def test_mcp_full_vlm_workflow_and_vla_recording(tmp_path):
 
         tools = asyncio.run(mcp.list_tools())
         tool_names = {t.name for t in tools}
-        assert {
+        expected_route2 = {
             "list_arms",
             "get_robot_state",
             "capture_camera",
@@ -58,16 +59,22 @@ def test_mcp_full_vlm_workflow_and_vla_recording(tmp_path):
             "check_ik",
             "move_tcp_delta",
             "move_tcp_pose",
+            "move_tcp_waypoints",
             "set_gripper",
             "list_poses",
+            "save_pose",
             "go_to_pose",
             "start_recording",
             "stop_recording",
             "emergency_stop",
-        }.issubset(tool_names)
+        }
+        assert tool_names == expected_route2
+        assert "run_vla_skill" not in tool_names
 
-        # 1. Inspect fleet & capabilities (including third-person scene RGB-D camera)
+        # 1. Inspect fleet & capabilities (including protocol_version & scene RGB-D camera)
         fleet = _call_json(mcp, "list_arms")
+        assert fleet["protocol_version"] == "r1-mcp-route2-v1"
+        assert fleet["mcp_profile"] == "route2"
         assert fleet["backend"] == "simulation"
         assert fleet["arms"]["arm4"]["rgb_camera"] is True
         assert fleet["arms"]["arm4"]["depth_supported"] is False
@@ -146,17 +153,75 @@ def test_mcp_full_vlm_workflow_and_vla_recording(tmp_path):
         with pytest.raises(Exception, match="exceeds safety limit"):
             _call_raw(mcp, "move_tcp_delta", {"arm": "arm4", "dx_m": 0.30})
 
-        # 6. Safe bounded delta move + gripper close
+        # 6. Safe bounded delta move + inline wrist observation + gripper-frame move + waypoints + grasp feedback
         start_z = st["tcp_xyz_m"][2]
-        after_move = _call_json(mcp, "move_tcp_delta", {"arm": "arm4", "dz_m": 0.04, "wait": True})
+        res_move = _call_raw(mcp, "move_tcp_delta", {"arm": "arm4", "dz_m": 0.04, "wait": True})
+        assert not res_move.is_error
+        assert len(res_move.content) == 2
+        assert res_move.content[1].mime_type == "image/jpeg"
+        after_move = json.loads(res_move.content[0].text)
         assert after_move["mode"] == "cartesian"
         assert after_move["tcp_xyz_m"][2] - start_z > 0.02
+        assert after_move["observation"]["images"] == ["wrist_rgb"]
+        assert after_move["motion"]["frame"] == "base"
+        assert set(after_move["gripper_axes_in_base"]) == {"forward", "left", "up"}
 
-        after_grip = _call_json(
+        # 6b. Gripper-frame delta move with observe="none" returns zero images & moves along gripper forward axis
+        fwd_axis = after_move["gripper_axes_in_base"]["forward"]
+        before_grip_xyz = after_move["tcp_xyz_m"]
+        res_gmove = _call_raw(
+            mcp,
+            "move_tcp_delta",
+            {"arm": "arm4", "dx_m": 0.03, "frame": "gripper", "wait": True, "observe": "none"},
+        )
+        assert not res_gmove.is_error
+        assert len(res_gmove.content) == 1
+        after_gmove = json.loads(res_gmove.content[0].text)
+        assert after_gmove["motion"]["frame"] == "gripper"
+        assert after_gmove["observation"]["images"] == []
+        cmd_base = after_gmove["motion"]["commanded_dxyz_base_m"]
+        assert math.dist(cmd_base, [0.03 * v for v in fwd_axis]) < 0.002
+        assert math.dist(after_gmove["tcp_xyz_m"], before_grip_xyz) > 0.01
+
+        # 6c. Multi-segment waypoints (pre-validates oversized segment before moving, executes valid sequence)
+        with pytest.raises(Exception, match="exceeds"):
+            _call_raw(
+                mcp,
+                "move_tcp_waypoints",
+                {"arm": "arm4", "waypoints": [{"dz_m": 0.02}, {"dx_m": 0.25}]},
+            )
+        res_wp = _call_raw(
+            mcp,
+            "move_tcp_waypoints",
+            {
+                "arm": "arm4",
+                "waypoints": [{"dz_m": 0.02}, {"dy_m": 0.02}],
+                "frame": "base",
+                "observe": "multi_view",
+            },
+        )
+        assert not res_wp.is_error
+        assert len(res_wp.content) == 3  # Text + wrist_rgb + scene_rgb
+        wp_meta = json.loads(res_wp.content[0].text)
+        assert wp_meta["motion"]["waypoints_completed"] == 2
+        assert wp_meta["observation"]["images"] == ["wrist_rgb", "scene_rgb"]
+
+        # 6d. Bookmark pose via save_pose and verify list_poses
+        saved = _call_json(mcp, "save_pose", {"arm": "arm4", "name": "above_beaker"})
+        assert any(p["name"] == "above_beaker" for p in saved["saved"])
+
+        # 6e. Gripper close with inline wrist image & grasp_feedback telemetry
+        res_grip = _call_raw(
             mcp, "set_gripper", {"arm": "arm4", "opening": 0.2, "force_scale": 0.4, "wait": True}
         )
+        assert not res_grip.is_error
+        assert len(res_grip.content) == 2
+        assert res_grip.content[1].mime_type == "image/jpeg"
+        after_grip = json.loads(res_grip.content[0].text)
         assert after_grip["gripper"]["force_scale"] == 0.4
         assert after_grip["gripper"]["opening"] < 0.35
+        assert "grasp_feedback" in after_grip
+        assert after_grip["grasp_feedback"]["opening_after"] == after_grip["gripper"]["opening"]
 
         # 7. Stop VLA recording and verify Parquet + MP4 episode saved
         rec_stop = _call_json(mcp, "stop_recording", {"discard": False})
@@ -174,3 +239,21 @@ def test_mcp_full_vlm_workflow_and_vla_recording(tmp_path):
         assert estop_hard["arms"]["arm4"] == "idle"
         disc = _call_json(mcp, "disconnect_arm", {"arm": "arm4"})
         assert disc["connected"] is False
+
+
+def test_mcp_profile_split_and_schema_export():
+    r2_mcp = export_tool_schemas(profile="route2", schema_format="mcp")
+    r2_openai = export_tool_schemas(profile="route2", schema_format="openai")
+    r3_mcp = export_tool_schemas(profile="route3", schema_format="mcp")
+
+    assert r2_mcp["protocol_version"] == "r1-mcp-route2-v1"
+    assert r2_mcp["mcp_profile"] == "route2"
+    assert r2_mcp["tool_count"] == 18
+    assert r2_openai["tool_count"] == 18
+    assert all(t["type"] == "function" and "parameters" in t["function"] for t in r2_openai["tools"])
+
+    r2_names = {t["name"] for t in r2_mcp["tools"]}
+    r3_names = {t["name"] for t in r3_mcp["tools"]}
+    assert r3_mcp["protocol_version"] == "r1-mcp-route3-v1"
+    assert r2_names.issubset(r3_names)
+    assert r3_names - r2_names == {"get_vla_status", "run_vla_skill", "stop_vla_skill"}
