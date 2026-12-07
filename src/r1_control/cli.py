@@ -103,7 +103,7 @@ def _cmd_serve(args) -> int:
             "Native SDK not built on this host — starting in Simulation mode (switchable in UI on Linux)."
         )
     mgr = ArmManager(cfg, mock=start_mock)
-    app = create_app(mgr)
+    app = create_app(mgr, local_server_url=f"http://127.0.0.1:{args.port}")
     # Without a graceful-shutdown timeout uvicorn waits forever for open MJPEG/WebSocket
     # connections, so the lifespan shutdown (damped arm settle, serial port release) never
     # runs while a browser tab is open, and the next server cannot take the port lock.

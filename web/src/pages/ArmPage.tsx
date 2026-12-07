@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   ArrowLeft,
   Bookmark,
+  Bot,
   Box,
   Camera,
   Film,
@@ -30,6 +31,7 @@ import type {
   PlaybackState,
   PolicyState,
   RecordingState,
+  VlmState,
 } from "../api/types";
 import { ArmView3D } from "../components/ArmView3D";
 import { CameraView, type CameraViewMode } from "../components/CameraView";
@@ -39,6 +41,7 @@ import { PolicyCard } from "../components/PolicyCard";
 import { PoseCard } from "../components/PoseCard";
 import { TelemetryBar } from "../components/TelemetryBar";
 import { TrajectoryCard } from "../components/TrajectoryCard";
+import { VlmAgentCard } from "../components/VlmAgentCard";
 import { GamepadPanel } from "../components/teleop/GamepadPanel";
 import { KeyboardPanel } from "../components/teleop/KeyboardPanel";
 
@@ -52,6 +55,7 @@ interface Props {
   recording: RecordingState | null;
   playback: PlaybackState | null;
   policy: PolicyState | null;
+  vlm: VlmState | null;
   send: (payload: Record<string, unknown>) => void;
   onBack: () => void;
   onEstop: () => void;
@@ -131,6 +135,7 @@ export function ArmPage({
   recording,
   playback,
   policy,
+  vlm,
   send,
   onBack,
   onEstop,
@@ -139,6 +144,7 @@ export function ArmPage({
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
   const [teleopSource, setTeleopSource] = useState<"keyboard" | "gamepad">("keyboard");
+  const [autoMode, setAutoMode] = useState<"vlm" | "vla">("vlm");
   const [camViewMode, setCamViewMode] = useState<CameraViewMode>("wrist");
   const [layout, setLayout] = useState<Layout>(() => loadSavedLayout());
   const { width, containerRef, mounted } = useContainerWidth({ initialWidth: 1200 });
@@ -540,15 +546,46 @@ export function ArmPage({
 
             <div key="policy">
               <CardShell
-                title={t("policy.title")}
-                icon={<Sparkles className="w-3.5 h-3.5 text-indigo-500" />}
+                title={autoMode === "vlm" ? t("vlm.title") : t("policy.title")}
+                icon={
+                  autoMode === "vlm" ? (
+                    <Bot className="w-3.5 h-3.5 text-violet-500" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                  )
+                }
                 right={
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
-                    VLA 30Hz
-                  </span>
+                  <div className="inline-flex p-0.5 rounded-lg bg-slate-200/70 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                    <button
+                      onClick={() => setAutoMode("vlm")}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold transition ${
+                        autoMode === "vlm"
+                          ? "bg-white dark:bg-violet-500 text-slate-900 dark:text-white shadow-sm"
+                          : "text-slate-500 dark:text-slate-400"
+                      }`}
+                    >
+                      <Bot className="w-3 h-3" />
+                      <span>VLM · Route 2</span>
+                    </button>
+                    <button
+                      onClick={() => setAutoMode("vla")}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold transition ${
+                        autoMode === "vla"
+                          ? "bg-white dark:bg-indigo-500 text-slate-900 dark:text-white shadow-sm"
+                          : "text-slate-500 dark:text-slate-400"
+                      }`}
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>Pi0.5 VLA</span>
+                    </button>
+                  </div>
                 }
               >
-                <PolicyCard arm={arm} policy={policy} onNotify={onNotify} />
+                {autoMode === "vlm" ? (
+                  <VlmAgentCard arm={arm} vlm={vlm} policy={policy} onNotify={onNotify} />
+                ) : (
+                  <PolicyCard arm={arm} policy={policy} onNotify={onNotify} />
+                )}
               </CardShell>
             </div>
 

@@ -23,6 +23,7 @@ from ..manager import ArmManager
 from ..policy import Pi05PolicyRunner
 from ..poses import PoseStore
 from ..recording import LeRobotDatasetStore, TrajectoryPlayer, TrajectoryRecorder
+from ..vlm_agent import VlmAgentRunner
 
 WEB_DIST_DIR = repo_root() / "web" / "dist"
 
@@ -169,6 +170,24 @@ class PolicyStartRequest(BaseModel):
     record_video: bool = True
 
 
+class VlmHealthRequest(BaseModel):
+    base_url: str | None = None
+    model: str | None = None
+
+
+class VlmStartRequest(BaseModel):
+    arm: str
+    prompt: str | None = None
+    base_url: str | None = None
+    model: str | None = None
+    reasoning_effort: Literal["low", "high", "xhigh", "none"] = "low"
+    max_steps: int = Field(default=25, ge=1, le=80)
+    max_images_in_context: int = Field(default=0, ge=0, le=16)
+    initial_view: Literal["wrist", "multi_view"] = "wrist"
+    temperature: float = Field(default=0.2, ge=0.0, le=1.5)
+    record_video: bool = True
+
+
 def _get_arm_or_404(manager: ArmManager, name: str):
     try:
         return manager.get(name)
@@ -184,13 +203,19 @@ def _resolve_rpy_rad(req: CartesianTargetRequest) -> list[float] | None:
     return None
 
 
-def create_app(manager: ArmManager) -> FastAPI:
+def create_app(manager: ArmManager, *, local_server_url: str = "http://127.0.0.1:8090") -> FastAPI:
     cameras = CameraManager(manager.config, mock=manager.mock)
     poses = PoseStore(manager.config.poses_file)
     rec_store = LeRobotDatasetStore(manager.config.recordings_dir, default_fps=30)
     recorder = TrajectoryRecorder(manager, cameras, rec_store, poses=poses, fps=30)
     player = TrajectoryPlayer(manager, rec_store)
     policy = Pi05PolicyRunner(manager, cameras, poses=poses, recorder=recorder)
+    vlm_agent = VlmAgentRunner(
+        manager,
+        cameras,
+        local_server_url=local_server_url,
+        recorder=recorder,
+    )
     host_gamepad = HostGamepadService(manager, recorder=recorder)
 
     def _auto_save_last(ctrl) -> None:
@@ -210,6 +235,7 @@ def create_app(manager: ArmManager) -> FastAPI:
         try:
             yield
         finally:
+            vlm_agent.stop()
             policy.stop()
             player.stop()
             recorder.stop(discard=True)
@@ -383,6 +409,7 @@ def create_app(manager: ArmManager) -> FastAPI:
     async def switch_backend(req: BackendModeRequest):
         target_mock = req.mode == "sim"
         try:
+            vlm_agent.stop()
             policy.stop()
             player.stop()
             recorder.stop(discard=True)
@@ -412,6 +439,8 @@ def create_app(manager: ArmManager) -> FastAPI:
     @app.post("/api/arms/{name}/disconnect")
     async def disconnect_arm(name: str):
         ctrl = _get_arm_or_404(manager, name)
+        if vlm_agent.state_dict()["arm"] == name:
+            vlm_agent.stop()
         if policy.state_dict()["arm"] == name:
             policy.stop()
         if player.state_dict()["arm"] == name:
@@ -595,6 +624,7 @@ def create_app(manager: ArmManager) -> FastAPI:
 
     @app.post("/api/estop")
     async def estop():
+        vlm_agent.stop()
         policy.stop()
         player.stop()
         recorder.cancel_workflow()
@@ -615,6 +645,8 @@ def create_app(manager: ArmManager) -> FastAPI:
     @app.post("/api/policy/start")
     async def start_policy(req: PolicyStartRequest):
         _get_arm_or_404(manager, req.arm)
+        if vlm_agent.state_dict()["active"]:
+            raise HTTPException(status_code=400, detail="Stop VLM Agent before starting Pi0.5")
         if player.state_dict()["active"]:
             raise HTTPException(status_code=400, detail="Stop playback before starting Pi0.5")
         if recorder.state_dict()["recording"]:
@@ -639,6 +671,50 @@ def create_app(manager: ArmManager) -> FastAPI:
     @app.post("/api/policy/stop")
     async def stop_policy():
         return await asyncio.to_thread(policy.stop)
+
+    @app.get("/api/vlm/status")
+    async def get_vlm_status():
+        return vlm_agent.state_dict()
+
+    @app.post("/api/vlm/health")
+    async def check_vlm_health(req: VlmHealthRequest | None = None):
+        url = req.base_url if req is not None else None
+        model = req.model if req is not None else None
+        try:
+            return await asyncio.to_thread(vlm_agent.check_health, url, model)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/vlm/start")
+    async def start_vlm(req: VlmStartRequest):
+        _get_arm_or_404(manager, req.arm)
+        if policy.state_dict()["active"]:
+            raise HTTPException(status_code=400, detail="Stop Pi0.5 policy before starting VLM Agent")
+        if player.state_dict()["active"]:
+            raise HTTPException(status_code=400, detail="Stop playback before starting VLM Agent")
+        if recorder.state_dict()["recording"]:
+            raise HTTPException(
+                status_code=400, detail="Stop active recording before starting VLM Agent"
+            )
+        try:
+            return vlm_agent.start(
+                req.arm,
+                prompt=req.prompt,
+                base_url=req.base_url,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+                max_steps=req.max_steps,
+                max_images_in_context=req.max_images_in_context,
+                initial_view=req.initial_view,
+                temperature=req.temperature,
+                record_video=req.record_video,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/vlm/stop")
+    async def stop_vlm():
+        return await asyncio.to_thread(vlm_agent.stop)
 
     @app.get("/api/recordings")
     async def list_recordings(arm: str | None = None):
@@ -751,6 +827,7 @@ def create_app(manager: ArmManager) -> FastAPI:
                             "recording": recorder.state_dict(),
                             "playback": player.state_dict(),
                             "policy": policy.state_dict(),
+                            "vlm": vlm_agent.state_dict(),
                         }
                     )
                     await asyncio.sleep(0.05)  # 20 Hz UI telemetry
@@ -763,6 +840,7 @@ def create_app(manager: ArmManager) -> FastAPI:
                 msg = await ws.receive_json()
                 msg_type = msg.get("type")
                 if msg_type == "estop":
+                    vlm_agent.stop()
                     policy.stop()
                     player.stop()
                     manager.estop_all("WebSocket E-STOP")

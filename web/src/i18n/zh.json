@@ -223,5 +223,33 @@
     "needKey": "请在 ThinkPad 启动 r1 serve 前通过环境变量导出 INF_API_KEY",
     "started": "已启动 Pi0.5 真机闭环",
     "stopped": "已停止 Pi0.5 并切至 HOLD 悬停"
+  },
+  "vlm": {
+    "title": "VLM Agent (路线 2 · MCP)",
+    "endpoint": "OpenAI 兼容推理地址 (/v1)",
+    "model": "模型 ID",
+    "prompt": "任务指令 (Prompt)",
+    "effort": "思考强度",
+    "maxSteps": "最大轮次",
+    "initView": "初始视角",
+    "viewWrist": "仅腕部 (Wrist)",
+    "viewMulti": "双视角 (Multi-View)",
+    "imgWindow": "历史图像窗口",
+    "imgAuto": "自动 (PrefixCache 最优)",
+    "recordVideo": "同步录双目视频",
+    "needUrl": "请先填写 VLM 推理服务 Base URL",
+    "keyReady": "API Key 已就绪",
+    "keyMissing": "未配置 API Key",
+    "checkHealth": "检查模型",
+    "checking": "检查中...",
+    "start": "启动 VLM 闭环",
+    "stop": "停止并悬停 (HOLD)",
+    "phaseIdle": "待机",
+    "phaseRunning": "推理执行中",
+    "phaseStopping": "正在停止...",
+    "needConnect": "请先连接机械臂再启动 VLM Agent",
+    "needKey": "请在 ThinkPad 启动 r1 serve 前通过环境变量导出 INF_API_KEY 或 VLM_API_KEY",
+    "started": "已启动路线 2 VLM 闭环",
+    "stopped": "已停止 VLM Agent 并切至 HOLD 悬停"
   }
 }

@@ -235,3 +235,46 @@ export interface PolicyState {
   error: string | null;
   last_episode?: EpisodeMeta | null;
 }
+
+export interface VlmStepEvent {
+  step: number;
+  kind: "init" | "tool" | "final";
+  elapsed_s: number;
+  summary?: string;
+  llm_ms?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  reasoning?: string;
+  content?: string;
+  tools?: string[];
+}
+
+export interface VlmState {
+  active: boolean;
+  phase: "idle" | "running" | "stopping";
+  arm: string | null;
+  profile: string;
+  protocol_version: string;
+  base_url: string;
+  model: string;
+  api_key_configured: boolean;
+  prompt: string;
+  reasoning_effort: "low" | "high" | "xhigh" | "none";
+  max_steps: number;
+  max_images_in_context: number;
+  initial_view: "wrist" | "multi_view";
+  temperature: number;
+  record_video: boolean;
+  step: number;
+  tool_calls_count: number;
+  elapsed_s: number;
+  last_llm_ms: number | null;
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  available_models?: string[];
+  final_message: string | null;
+  error: string | null;
+  last_episode?: EpisodeMeta | null;
+  trace_path: string | null;
+  events: VlmStepEvent[];
+}

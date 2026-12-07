@@ -223,5 +223,33 @@
     "needKey": "Export INF_API_KEY in the server environment before launching r1 serve",
     "started": "Pi0.5 rollout started",
     "stopped": "Pi0.5 stopped (arm switched to HOLD)"
+  },
+  "vlm": {
+    "title": "VLM Agent (Route 2 · MCP)",
+    "endpoint": "OpenAI-Compatible Base URL (/v1)",
+    "model": "Model ID",
+    "prompt": "Task Prompt",
+    "effort": "Reasoning Effort",
+    "maxSteps": "Max Steps",
+    "initView": "Initial View",
+    "viewWrist": "Wrist Only",
+    "viewMulti": "Multi-View",
+    "imgWindow": "Image Window",
+    "imgAuto": "Auto (Max Prefix Cache)",
+    "recordVideo": "Record dual video",
+    "needUrl": "Enter the VLM Base URL first",
+    "keyReady": "API Key ready",
+    "keyMissing": "API Key missing",
+    "checkHealth": "Models",
+    "checking": "Checking...",
+    "start": "Start VLM Agent",
+    "stop": "Stop & HOLD",
+    "phaseIdle": "Idle",
+    "phaseRunning": "Running",
+    "phaseStopping": "Stopping...",
+    "needConnect": "Connect the arm before starting VLM Agent",
+    "needKey": "Export INF_API_KEY or VLM_API_KEY before launching r1 serve",
+    "started": "Route 2 VLM Agent started",
+    "stopped": "VLM Agent stopped (arm switched to HOLD)"
   }
 }
