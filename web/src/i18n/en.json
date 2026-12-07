@@ -199,6 +199,9 @@
   },
   "policy": {
     "title": "Pi0.5 VLA Policy",
+    "modelPreset": "2×2 Model Switcher (auto-tagged in recording)",
+    "endpointPlaceholder": "Paste Inspire HTTPS Endpoint URL for this model (auto-saved)",
+    "needUrl": "Enter an Endpoint URL for the selected model first",
     "keyReady": "INF_API_KEY ready",
     "keyMissing": "INF_API_KEY missing",
     "checkHealth": "Health",

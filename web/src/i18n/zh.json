@@ -199,6 +199,9 @@
   },
   "policy": {
     "title": "Pi0.5 VLA 自主策略",
+    "modelPreset": "2×2 对照模型切换（自动记入录屏标签）",
+    "endpointPlaceholder": "粘贴该模型的 Inspire HTTPS Endpoint URL（自动记住）",
+    "needUrl": "请先为当前选中模型填写 Endpoint URL",
     "keyReady": "INF_API_KEY 已就绪",
     "keyMissing": "未配置 INF_API_KEY",
     "checkHealth": "检查服务",

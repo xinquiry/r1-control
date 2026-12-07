@@ -202,12 +202,20 @@ export interface EpisodeMeta {
   created_at: number;
 }
 
+export interface PolicyPreset {
+  id: string;
+  label: string;
+  url: string;
+}
+
 export interface PolicyState {
   active: boolean;
   phase: "idle" | "homing" | "running" | "stopping";
   arm: string | null;
+  model_label?: string;
   policy_url: string;
   prompt: string;
+  presets?: PolicyPreset[];
   api_key_configured: boolean;
   exec_steps: number;
   speed_scale: number;

@@ -26,6 +26,23 @@ from .recording import TrajectoryRecorder
 DEFAULT_POLICY_URL = "https://pbe8koaqohedchbphcecoopggcqkhgok.openapi-qb-nat2.sii.edu.cn"
 DEFAULT_PROMPT = "Pick up the striped cup and place it on the white pad."
 
+DEFAULT_MODEL_PRESETS: tuple[tuple[str, str, str, str], ...] = (
+    ("baseline", "Baseline (50 Full)", "PI05_URL_BASELINE", DEFAULT_POLICY_URL),
+    ("50-lora", "50-LoRA", "PI05_URL_50_LORA", ""),
+    ("62-lora", "62-LoRA", "PI05_URL_62_LORA", ""),
+    ("62-full", "62-Full", "PI05_URL_62_FULL", ""),
+)
+
+
+def _load_env_presets() -> list[dict[str, str]]:
+    presets: list[dict[str, str]] = []
+    for key, label, env_var, fallback in DEFAULT_MODEL_PRESETS:
+        url = os.environ.get(env_var, "").strip()
+        if not url and key == "baseline":
+            url = os.environ.get("PI05_POLICY_URL", fallback).strip()
+        presets.append({"id": key, "label": label, "url": url})
+    return presets
+
 
 class Pi05PolicyRunner:
     """Runs synchronous closed-loop Pi0.5 rollouts directly against ArmController & CameraManager."""
@@ -50,11 +67,12 @@ class Pi05PolicyRunner:
         self._phase: str = "idle"  # idle | homing | running | stopping
         self._arm_name: str | None = None
         self._scene_cam: str = "scene"
+        self._model_label: str = "baseline"
         self._policy_url: str = os.environ.get("PI05_POLICY_URL", DEFAULT_POLICY_URL).strip()
         self._prompt: str = os.environ.get("PI05_DEFAULT_PROMPT", DEFAULT_PROMPT).strip()
         self._exec_steps: int = 28
         self._speed_scale: float = 1.0
-        self._max_duration_s: float = 65.0
+        self._max_duration_s: float = 80.0
         self._max_jump_rad: float = 0.50
         self._fps: float = 30.0
         self._reset_home: bool = True
@@ -93,8 +111,10 @@ class Pi05PolicyRunner:
                 "active": active,
                 "phase": self._phase,
                 "arm": self._arm_name,
+                "model_label": self._model_label,
                 "policy_url": self._policy_url,
                 "prompt": self._prompt,
+                "presets": _load_env_presets(),
                 "api_key_configured": bool(self._api_key()),
                 "exec_steps": self._exec_steps,
                 "speed_scale": round(self._speed_scale, 2),
@@ -149,11 +169,12 @@ class Pi05PolicyRunner:
         self,
         arm_name: str,
         *,
+        model_label: str | None = None,
         prompt: str | None = None,
         policy_url: str | None = None,
         exec_steps: int = 28,
         speed_scale: float = 1.0,
-        max_duration_s: float = 65.0,
+        max_duration_s: float = 80.0,
         max_jump_rad: float = 0.50,
         fps: float = 30.0,
         reset_home: bool = True,
@@ -179,10 +200,12 @@ class Pi05PolicyRunner:
             if not clean_url:
                 raise ValueError("Policy URL must not be empty")
             clean_prompt = (prompt if prompt is not None else self._prompt).strip() or DEFAULT_PROMPT
+            clean_label = (model_label or self._model_label or "custom").strip() or "custom"
 
             self._phase = "homing" if reset_home else "running"
             self._arm_name = arm_name
             self._scene_cam = scene_cam
+            self._model_label = clean_label
             self._policy_url = clean_url
             self._prompt = clean_prompt
             self._exec_steps = max(1, min(50, int(exec_steps)))
@@ -252,6 +275,7 @@ class Pi05PolicyRunner:
         with self._lock:
             arm_name = self._arm_name or ""
             scene_cam_name = self._scene_cam
+            model_label = self._model_label
             policy_url = self._policy_url
             prompt = self._prompt
             exec_steps = self._exec_steps
@@ -318,9 +342,10 @@ class Pi05PolicyRunner:
             if record_video and self.recorder is not None:
                 try:
                     if not self.recorder.state_dict().get("recording"):
+                        tag = f"pi05_eval[{model_label}]" if model_label else "pi05_eval"
                         self.recorder.start(
                             arm_name,
-                            task=f"pi05_eval: {prompt}",
+                            task=f"{tag}: {prompt}",
                             record_video=True,
                         )
                         recording_started = True

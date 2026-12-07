@@ -66,17 +66,17 @@ const MODES: Array<Exclude<ControlMode, "disconnected" | "fault" | "settling">> 
   "joint",
 ];
 
-const LAYOUT_STORAGE_KEY = "r1_workspace_layout_v4";
+const LAYOUT_STORAGE_KEY = "r1_workspace_layout_v5";
 
 const DEFAULT_LAYOUT: Layout = [
   { i: "urdf3d", x: 0, y: 0, w: 6, h: 9, minW: 4, minH: 6 },
   { i: "camera", x: 0, y: 9, w: 6, h: 6, minW: 3, minH: 4 },
   { i: "teleop", x: 6, y: 0, w: 6, h: 10, minW: 4, minH: 7 },
   { i: "gripper", x: 6, y: 10, w: 6, h: 5, minW: 4, minH: 4 },
-  { i: "policy", x: 0, y: 15, w: 6, h: 7, minW: 4, minH: 6 },
-  { i: "trajectory", x: 6, y: 15, w: 6, h: 7, minW: 4, minH: 5 },
-  { i: "poses", x: 0, y: 22, w: 5, h: 6, minW: 4, minH: 5 },
-  { i: "telemetry", x: 5, y: 22, w: 7, h: 6, minW: 5, minH: 4 },
+  { i: "policy", x: 0, y: 15, w: 6, h: 8, minW: 4, minH: 7 },
+  { i: "trajectory", x: 6, y: 15, w: 6, h: 8, minW: 4, minH: 5 },
+  { i: "poses", x: 0, y: 23, w: 5, h: 6, minW: 4, minH: 5 },
+  { i: "telemetry", x: 5, y: 23, w: 7, h: 6, minW: 5, minH: 4 },
 ];
 
 function loadSavedLayout(): Layout {

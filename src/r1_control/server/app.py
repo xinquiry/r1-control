@@ -156,11 +156,12 @@ class PolicyHealthRequest(BaseModel):
 
 class PolicyStartRequest(BaseModel):
     arm: str
+    model_label: str | None = None
     prompt: str | None = None
     policy_url: str | None = None
     exec_steps: int = Field(default=28, ge=1, le=50)
     speed_scale: float = Field(default=1.0, ge=0.1, le=1.0)
-    max_duration_s: float = Field(default=65.0, ge=5.0, le=300.0)
+    max_duration_s: float = Field(default=80.0, ge=5.0, le=300.0)
     max_jump_rad: float = Field(default=0.50, ge=0.1, le=2.0)
     fps: float = Field(default=30.0, ge=5.0, le=60.0)
     reset_home: bool = True
@@ -616,6 +617,7 @@ def create_app(manager: ArmManager) -> FastAPI:
         try:
             return policy.start(
                 req.arm,
+                model_label=req.model_label,
                 prompt=req.prompt,
                 policy_url=req.policy_url,
                 exec_steps=req.exec_steps,
