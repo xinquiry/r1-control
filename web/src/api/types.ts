@@ -238,7 +238,7 @@ export interface PolicyState {
 
 export interface VlmStepEvent {
   step: number;
-  kind: "init" | "tool" | "final";
+  kind: "init" | "tool" | "warn" | "final";
   elapsed_s: number;
   summary?: string;
   llm_ms?: number;
@@ -246,6 +246,7 @@ export interface VlmStepEvent {
   completion_tokens?: number;
   reasoning?: string;
   content?: string;
+  warning?: string | null;
   tools?: string[];
 }
 

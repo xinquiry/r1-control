@@ -81,6 +81,9 @@ Recommended closed-loop Route 2 manipulation workflow:
      ALL default to `observe="wrist"` and automatically return the post-action image inline —
      do NOT call `capture_camera` redundantly after a motion/gripper call unless you passed
      `observe="none"` or want a fresh view.
+   - Prefer `observe="wrist"` during step-by-step alignment and grasping (keeps context compact
+     and avoids angled third-person left/right sign confusion); only request `observe="multi_view"`
+     occasionally when you need a global scene check.
    - Use `move_tcp_waypoints` (up to 5 segments) for safe multi-segment transit (e.g., lift ->
      translate -> descend) in a single turn; use single `move_tcp_delta(..., frame="gripper")`
      steps for fine millimeter visual alignment.
@@ -308,11 +311,17 @@ class R1ApiClient:
         arm: str,
         target_xyz: list[float],
         *,
-        timeout_s: float = 4.0,
-        pos_tol_m: float = 0.008,
+        timeout_s: float = 4.5,
+        pos_tol_m: float = 0.0025,
+        rot_tol_deg: float = 1.5,
     ) -> tuple[dict[str, Any], bool]:
+        """Wait until both TCP position AND orientation converge to controller target or settle."""
+        # Give the 100 Hz control loop a brief head start so small steps / pure rotations
+        # never exit immediately on the stale pre-motion pose.
+        time.sleep(0.08)
         deadline = time.monotonic() + timeout_s
         last_xyz: list[float] | None = None
+        last_rot: np.ndarray | None = None
         still_count = 0
         settled = False
         state, _ = self.get_arm(arm)
@@ -320,20 +329,45 @@ class R1ApiClient:
             state, _ = self.get_arm(arm)
             if not state.get("connected") or state.get("mode") != "cartesian":
                 break
-            xyz = (state.get("tcp") or {}).get("xyz_m")
+            tcp = state.get("tcp") or {}
+            xyz = tcp.get("xyz_m")
+            rpy = tcp.get("rpy_deg")
+            tgt_xyz = tcp.get("target_xyz_m") or target_xyz
+            tgt_rpy = tcp.get("target_rpy_deg")
+
             if xyz is not None:
-                err = math.dist(xyz, target_xyz)
-                if err <= pos_tol_m:
+                pos_err = math.dist(xyz, tgt_xyz)
+                rot_err_deg = 0.0
+                cur_rot: np.ndarray | None = None
+                if rpy is not None and len(rpy) == 3:
+                    cur_rot = ArmKinematics.rpy_to_matrix([math.radians(float(v)) for v in rpy])
+                    if tgt_rpy is not None and len(tgt_rpy) == 3:
+                        tgt_rot = ArmKinematics.rpy_to_matrix(
+                            [math.radians(float(v)) for v in tgt_rpy]
+                        )
+                        rot_err_deg = math.degrees(
+                            ArmKinematics.orientation_error_rad(tgt_rot, cur_rot)
+                        )
+
+                if pos_err <= pos_tol_m and rot_err_deg <= rot_tol_deg:
                     settled = True
                     break
-                if last_xyz is not None and math.dist(xyz, last_xyz) < 0.001:
+
+                pos_still = last_xyz is not None and math.dist(xyz, last_xyz) < 0.0008
+                rot_still = True
+                if cur_rot is not None and last_rot is not None:
+                    d_rot_deg = math.degrees(ArmKinematics.orientation_error_rad(cur_rot, last_rot))
+                    rot_still = d_rot_deg < 0.35
+                if pos_still and rot_still:
                     still_count += 1
                     if still_count >= 5:
                         settled = True
                         break
                 else:
                     still_count = 0
+
                 last_xyz = xyz
+                last_rot = cur_rot
             time.sleep(0.06)
         return state, settled
 

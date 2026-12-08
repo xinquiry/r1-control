@@ -478,6 +478,15 @@ export function VlmAgentCard({ arm, vlm, policy, onNotify }: Props) {
                       → {line}
                     </div>
                   ))}
+                  {ev.warning && (
+                    <div className="text-amber-300 break-all">⚠ {ev.warning}</div>
+                  )}
+                </div>
+              )}
+              {ev.kind === "warn" && (
+                <div className="text-amber-300">
+                  [warn step {ev.step} · {ev.llm_ms ? `${(ev.llm_ms / 1000).toFixed(2)}s` : ""}]{" "}
+                  {ev.summary}
                 </div>
               )}
               {ev.kind === "final" && (

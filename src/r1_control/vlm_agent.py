@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import threading
 import time
@@ -37,7 +38,17 @@ DEFAULT_VLM_PROMPT = "请观察当前视野，小步对准并轻柔抓取前方�
 ReasoningEffort = Literal["low", "high", "xhigh", "none"]
 InitialView = Literal["wrist", "multi_view"]
 
-AUTO_IMAGE_SAFETY_CAP = 16
+MAX_TOKENS_BY_EFFORT: dict[str, int] = {
+    "none": 1024,
+    "low": 2048,
+    "high": 4096,
+    "xhigh": 8192,
+}
+
+AUTO_IMAGE_NORMAL_CAP = 8
+AUTO_IMAGE_TIGHT_CAP = 4
+PROMPT_TOKEN_TIGHTEN_THRESHOLD = 20_000
+MAX_CONSECUTIVE_TRUNCATIONS = 2
 
 
 def _extract_mcp_parts(result: Any) -> tuple[str, list[tuple[str, str]]]:
@@ -58,18 +69,86 @@ def _extract_mcp_parts(result: Any) -> tuple[str, list[tuple[str, str]]]:
     return ("\n".join(texts) if texts else "{}"), images
 
 
+def _compact_tool_json(raw_text: str) -> str:
+    """Condense older verbose MCP tool JSON (~600 tok) into ~45 tok to prevent 32K overflow."""
+    try:
+        obj = json.loads(raw_text)
+    except Exception:
+        return raw_text[:240]
+    if not isinstance(obj, dict):
+        return raw_text[:240]
+    if "error" in obj:
+        return json.dumps({"error": obj["error"]}, ensure_ascii=False)
+
+    slim: dict[str, Any] = {}
+    for k in ("arm", "mode", "fault", "tcp_xyz_m", "tcp_rpy_deg"):
+        if k in obj and obj[k] is not None:
+            slim[k] = obj[k]
+    if isinstance(obj.get("motion"), dict):
+        m = obj["motion"]
+        slim["motion"] = {
+            k: m[k]
+            for k in (
+                "frame",
+                "actual_dxyz_base_m",
+                "position_error_mm",
+                "waypoints_completed",
+                "waypoints_total",
+                "aborted_reason",
+            )
+            if k in m and m[k] is not None
+        }
+    if isinstance(obj.get("grasp_feedback"), dict):
+        gf = obj["grasp_feedback"]
+        slim["grasp_feedback"] = {
+            k: gf[k]
+            for k in ("opening_after", "delta_tau_nm", "grasping", "contact_suspected")
+            if k in gf
+        }
+    elif isinstance(obj.get("gripper"), dict):
+        g = obj["gripper"]
+        slim["gripper"] = {
+            k: g[k] for k in ("opening", "grasping", "tau_nm") if k in g and g[k] is not None
+        }
+    if isinstance(obj.get("depth"), dict) and "sampled_points" in obj["depth"]:
+        slim["sampled_points"] = obj["depth"]["sampled_points"]
+    return json.dumps(slim, ensure_ascii=False) if slim else raw_text[:240]
+
+
 def _trim_images_for_request(
     history: list[dict[str, Any]],
     *,
     max_images: int,
+    last_prompt_tokens: int = 0,
+    keep_full_tool_turns: int = 2,
 ) -> list[dict[str, Any]]:
-    """Build a request message list keeping only the last ``limit`` images without mutating history.
+    """Build a bounded request message list without mutating full archived history.
 
-    When ``max_images <= 0``, keeps up to ``AUTO_IMAGE_SAFETY_CAP`` images so vLLM
-    Prefix Caching stays 100% hot throughout typical 8-20 turn tasks while staying safely
-    inside 32K context.
+    1. Compacts verbose ``role="tool"`` JSON responses older than the most recent
+       ``keep_full_tool_turns`` tool messages (~600 tok -> ~45 tok each).
+    2. Caps retained ``image_url`` entries (automatically tightening to 4 frames when
+       ``last_prompt_tokens > 20,000`` so 30+ step runs stay safely under 32K context).
     """
-    limit = max_images if max_images > 0 else AUTO_IMAGE_SAFETY_CAP
+    if max_images > 0:
+        limit = (
+            min(max_images, AUTO_IMAGE_TIGHT_CAP)
+            if last_prompt_tokens > PROMPT_TOKEN_TIGHTEN_THRESHOLD + 4000
+            else max_images
+        )
+    else:
+        limit = (
+            AUTO_IMAGE_TIGHT_CAP
+            if last_prompt_tokens > PROMPT_TOKEN_TIGHTEN_THRESHOLD
+            else AUTO_IMAGE_NORMAL_CAP
+        )
+
+    tool_indices = [i for i, m in enumerate(history) if m.get("role") == "tool"]
+    old_tool_indices = (
+        set(tool_indices[:-keep_full_tool_turns])
+        if len(tool_indices) > keep_full_tool_turns
+        else set()
+    )
+
     img_positions: list[tuple[int, int]] = []
     for m_idx, msg in enumerate(history):
         content = msg.get("content")
@@ -77,12 +156,16 @@ def _trim_images_for_request(
             for p_idx, part in enumerate(content):
                 if isinstance(part, dict) and part.get("type") == "image_url":
                     img_positions.append((m_idx, p_idx))
-    if len(img_positions) <= limit:
+    drop_img_set = set(img_positions[:-limit]) if len(img_positions) > limit else set()
+
+    if not old_tool_indices and not drop_img_set:
         return history
 
-    drop_set = set(img_positions[:-limit])
     out: list[dict[str, Any]] = []
     for m_idx, msg in enumerate(history):
+        if m_idx in old_tool_indices and isinstance(msg.get("content"), str):
+            out.append({**msg, "content": _compact_tool_json(msg["content"])})
+            continue
         content = msg.get("content")
         if not isinstance(content, list):
             out.append(msg)
@@ -90,7 +173,7 @@ def _trim_images_for_request(
         new_parts = []
         omitted = 0
         for p_idx, part in enumerate(content):
-            if (m_idx, p_idx) in drop_set:
+            if (m_idx, p_idx) in drop_img_set:
                 omitted += 1
             else:
                 new_parts.append(part)
@@ -105,6 +188,38 @@ def _trim_images_for_request(
     return out
 
 
+def _detect_loop_warning(
+    recent_calls: list[tuple[str, str]],
+    recent_xyz: list[list[float]],
+) -> str | None:
+    """Detect repetitive action cycles (A,A,A or A,B,A,B) or 3-step spatial stagnation."""
+    if len(recent_calls) >= 3 and recent_calls[-1] == recent_calls[-2] == recent_calls[-3]:
+        return (
+            "[Loop Guard] You issued the exact same tool call 3 times in a row. "
+            "Stop repeating it; re-check the latest wrist image crosshair vs target, "
+            "use frame='gripper' for fine eye-in-hand alignment, and prefer observe='wrist'."
+        )
+    if (
+        len(recent_calls) >= 4
+        and recent_calls[-1] == recent_calls[-3]
+        and recent_calls[-2] == recent_calls[-4]
+        and recent_calls[-1] != recent_calls[-2]
+    ):
+        return (
+            "[Loop Guard] You are stuck in an alternating 2-step loop (A -> B -> A -> B). "
+            "Stop oscillating; inspect the current wrist image and choose a direct corrective action "
+            "with frame='gripper' and observe='wrist'."
+        )
+    if len(recent_xyz) >= 4:
+        net_disp = math.dist(recent_xyz[-1], recent_xyz[-4])
+        if net_disp < 0.005:
+            return (
+                f"[Loop Guard] Net TCP displacement over the last 3 motions is only {net_disp * 1000:.1f} mm. "
+                "Check if the arm is blocked, oscillating, or needs a clearer step (>= 1.5 cm) or grasp."
+            )
+    return None
+
+
 def _summarize_tool_result(text: str, image_count: int) -> str:
     try:
         obj = json.loads(text)
@@ -112,6 +227,8 @@ def _summarize_tool_result(text: str, image_count: int) -> str:
         return text[:180]
     parts: list[str] = []
     if isinstance(obj, dict):
+        if "error" in obj:
+            parts.append(f"ERR={obj['error']}")
         xyz = obj.get("tcp_xyz_m")
         if isinstance(xyz, list) and len(xyz) == 3:
             parts.append(f"xyz=[{xyz[0]:.3f},{xyz[1]:.3f},{xyz[2]:.3f}]")
@@ -170,7 +287,7 @@ class VlmAgentRunner:
         self._prompt: str = os.environ.get("VLM_DEFAULT_PROMPT", DEFAULT_VLM_PROMPT).strip()
         self._reasoning_effort: ReasoningEffort = "low"
         self._max_steps: int = 25
-        self._max_images_in_context: int = 0  # 0 = keep all up to AUTO_IMAGE_SAFETY_CAP (max Prefix Cache hit)
+        self._max_images_in_context: int = 0
         self._initial_view: InitialView = "wrist"
         self._temperature: float = 0.2
         self._record_video: bool = True
@@ -396,15 +513,15 @@ class VlmAgentRunner:
                 "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
-            timeout=90.0,
+            timeout=120.0,
         )
 
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         status_label = "completed"
+        max_tokens = MAX_TOKENS_BY_EFFORT.get(reasoning_effort, 2048)
 
         try:
-            # Open JSONL trace log for offline audit & Route 2 SFT/GRPO data collection
             self._traces_dir.mkdir(parents=True, exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             trace_path = self._traces_dir / f"vlm_{ts}_{arm_name}.jsonl"
@@ -427,6 +544,7 @@ class VlmAgentRunner:
                     "base_url": base_url,
                     "model": model,
                     "reasoning_effort": reasoning_effort,
+                    "max_tokens": max_tokens,
                     "max_steps": max_steps,
                     "max_images_in_context": max_images,
                     "initial_view": initial_view,
@@ -435,7 +553,6 @@ class VlmAgentRunner:
                 }
             )
 
-            # Optional automatic LeRobot 30 Hz recording
             if record_video and self.recorder is not None:
                 try:
                     if not self.recorder.state_dict().get("recording"):
@@ -448,7 +565,6 @@ class VlmAgentRunner:
                 except Exception:
                     recording_started = False
 
-            # Build genuine Route 2 MCP server & OpenAI tool schemas
             mcp = create_mcp_server(
                 base_url=self._local_server_url,
                 profile="route2",
@@ -457,7 +573,6 @@ class VlmAgentRunner:
             schema_bundle = export_tool_schemas(profile="route2", schema_format="openai")
             openai_tools = schema_bundle["tools"]
 
-            # Capture initial observation automatically before Turn 1
             init_tool = "capture_multi_view" if initial_view == "multi_view" else "capture_camera"
             init_args: dict[str, Any] = {"arm": arm_name, "overlay_grid": True}
             if init_tool == "capture_multi_view":
@@ -471,7 +586,7 @@ class VlmAgentRunner:
                     "text": (
                         f"Target arm: `{arm_name}` (already connected; trajectory recording is "
                         "managed by the host — do NOT call `disconnect_arm`, `start_recording`, "
-                        "or `stop_recording`).\n"
+                        "or `stop_recording`). Prefer `observe='wrist'` for step-by-step servoing.\n"
                         f"User task: {prompt}\n\n"
                         f"Initial observation ({init_tool}):\n{init_text}"
                     ),
@@ -496,6 +611,11 @@ class VlmAgentRunner:
                 }
             )
 
+            last_prompt_tokens = 0
+            consecutive_truncations = 0
+            recent_calls: list[tuple[str, str]] = []
+            recent_xyz: list[list[float]] = []
+
             for step_idx in range(1, max_steps + 1):
                 if self._stop_evt.is_set():
                     status_label = "stopped"
@@ -509,14 +629,18 @@ class VlmAgentRunner:
                 with self._lock:
                     self._step = step_idx
 
-                req_messages = _trim_images_for_request(history, max_images=max_images)
+                req_messages = _trim_images_for_request(
+                    history,
+                    max_images=max_images,
+                    last_prompt_tokens=last_prompt_tokens,
+                )
                 req_body: dict[str, Any] = {
                     "model": model,
                     "messages": req_messages,
                     "tools": openai_tools,
                     "tool_choice": "auto",
                     "temperature": temperature,
-                    "max_tokens": 1024,
+                    "max_tokens": max_tokens,
                     "reasoning_effort": reasoning_effort,
                 }
 
@@ -539,10 +663,13 @@ class VlmAgentRunner:
                 usage = data.get("usage") or {}
                 p_tok = int(usage.get("prompt_tokens") or 0)
                 c_tok = int(usage.get("completion_tokens") or 0)
+                last_prompt_tokens = p_tok
 
                 choice = (data.get("choices") or [{}])[0]
+                finish_reason = str(choice.get("finish_reason") or "")
                 msg = choice.get("message") or {}
-                reasoning = str(msg.get("reasoning_content") or "").strip()
+                # vLLM >= 0.35 Qwen4 parser uses `reasoning`; older servers use `reasoning_content`.
+                reasoning = str(msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
                 content = str(msg.get("content") or "").strip()
                 tool_calls = msg.get("tool_calls") or []
 
@@ -551,6 +678,45 @@ class VlmAgentRunner:
                     self._total_prompt_tokens += p_tok
                     self._total_completion_tokens += c_tok
 
+                # Guard against truncated thinking (finish_reason=="length" with no tool call or text).
+                if finish_reason == "length" and not tool_calls and not content:
+                    consecutive_truncations += 1
+                    warn_msg = (
+                        f"Output hit max_tokens={max_tokens} during reasoning before emitting a tool call "
+                        f"({consecutive_truncations}/{MAX_CONSECUTIVE_TRUNCATIONS})."
+                    )
+                    ev = {
+                        "step": step_idx,
+                        "kind": "warn",
+                        "llm_ms": round(llm_ms, 1),
+                        "prompt_tokens": p_tok,
+                        "completion_tokens": c_tok,
+                        "reasoning": reasoning[:240],
+                        "summary": warn_msg,
+                        "elapsed_s": round(time.monotonic() - self._start_t, 1),
+                    }
+                    self._append_event(ev)
+                    _write_trace({"type": "step", **ev, "finish_reason": finish_reason, "full_reasoning": reasoning})
+                    if consecutive_truncations >= MAX_CONSECUTIVE_TRUNCATIONS:
+                        status_label = "error"
+                        with self._lock:
+                            self._error = (
+                                f"Model hit max_tokens={max_tokens} {consecutive_truncations} times in a row "
+                                "without emitting a tool call. Try lower reasoning_effort (low/high)."
+                            )
+                        break
+                    history.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your previous thought was truncated at the token limit before emitting a tool call. "
+                                "Think concisely (<300 words) and immediately call the next tool."
+                            ),
+                        }
+                    )
+                    continue
+
+                consecutive_truncations = 0
                 assistant_entry: dict[str, Any] = {"role": "assistant", "content": content}
                 if tool_calls:
                     assistant_entry["tool_calls"] = tool_calls
@@ -570,11 +736,18 @@ class VlmAgentRunner:
                         "elapsed_s": round(time.monotonic() - self._start_t, 1),
                     }
                     self._append_event(ev)
-                    _write_trace({"type": "step", **ev, "full_reasoning": reasoning, "full_content": content})
+                    _write_trace(
+                        {
+                            "type": "step",
+                            **ev,
+                            "finish_reason": finish_reason,
+                            "full_reasoning": reasoning,
+                            "full_content": content,
+                        }
+                    )
                     status_label = "completed"
                     break
 
-                # Execute each tool call sequentially against Route 2 MCP
                 turn_images: list[tuple[str, str]] = []
                 tool_summaries: list[str] = []
                 called_names: list[str] = []
@@ -613,6 +786,22 @@ class VlmAgentRunner:
                     with self._lock:
                         self._tool_calls_count += 1
 
+                    # Track recent calls and TCP progress for loop/stagnation detection
+                    call_sig = (fn_name, json.dumps(parsed_args, sort_keys=True, ensure_ascii=False))
+                    recent_calls.append(call_sig)
+                    if len(recent_calls) > 8:
+                        recent_calls = recent_calls[-8:]
+                    if fn_name in ("move_tcp_delta", "move_tcp_pose", "move_tcp_waypoints"):
+                        try:
+                            res_obj = json.loads(res_text)
+                            xyz = res_obj.get("tcp_xyz_m")
+                            if isinstance(xyz, list) and len(xyz) == 3:
+                                recent_xyz.append([float(v) for v in xyz])
+                                if len(recent_xyz) > 8:
+                                    recent_xyz = recent_xyz[-8:]
+                        except Exception:
+                            pass
+
                     history.append({"role": "tool", "tool_call_id": tc_id, "content": res_text})
                     turn_images.extend(res_imgs)
                     arg_brief = json.dumps(parsed_args, ensure_ascii=False)
@@ -630,13 +819,15 @@ class VlmAgentRunner:
                         }
                     )
 
-                if turn_images and not self._stop_evt.is_set():
-                    obs_parts: list[dict[str, Any]] = [
-                        {
-                            "type": "text",
-                            "text": f"[Inline observation after {', '.join(called_names)}]",
-                        }
-                    ]
+                loop_warning = _detect_loop_warning(recent_calls, recent_xyz)
+                if (turn_images or loop_warning) and not self._stop_evt.is_set():
+                    obs_text = f"[Inline observation after {', '.join(called_names)}]"
+                    if loop_warning:
+                        obs_text = f"{obs_text}\n{loop_warning}"
+                        # Reset tracking after nudging so we don't spam on every subsequent step
+                        recent_calls.clear()
+                        recent_xyz.clear()
+                    obs_parts: list[dict[str, Any]] = [{"type": "text", "text": obs_text}]
                     for mime, b64 in turn_images:
                         obs_parts.append(
                             {
@@ -654,6 +845,7 @@ class VlmAgentRunner:
                     "completion_tokens": c_tok,
                     "reasoning": reasoning[:240],
                     "tools": tool_summaries,
+                    "warning": loop_warning,
                     "elapsed_s": round(time.monotonic() - self._start_t, 1),
                 }
                 self._append_event(ev)
@@ -661,12 +853,14 @@ class VlmAgentRunner:
                     {
                         "type": "step",
                         "step": step_idx,
+                        "finish_reason": finish_reason,
                         "llm_ms": round(llm_ms, 1),
                         "prompt_tokens": p_tok,
                         "completion_tokens": c_tok,
                         "reasoning": reasoning,
                         "content": content,
                         "tool_results": trace_results,
+                        "loop_warning": loop_warning,
                         "elapsed_s": round(time.monotonic() - self._start_t, 1),
                     }
                 )
@@ -704,7 +898,6 @@ class VlmAgentRunner:
                 loop.close()
             except Exception:
                 pass
-            # Hold position safely (never cut torque while holding an object or lifted in air)
             try:
                 if ctrl.is_connected and ctrl.mode in (ControlMode.JOINT, ControlMode.CARTESIAN):
                     ctrl.set_mode(ControlMode.HOLD)
